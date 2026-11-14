@@ -10,6 +10,7 @@ interface StoreRow {
   is_production_center: boolean;
   address: string | null;
   is_active: boolean;
+  initial_cash_base?: number | null;
 }
 
 // --- Mappers ---
@@ -21,6 +22,7 @@ function toEntity(row: StoreRow): Store {
     isProductionCenter: row.is_production_center,
     address: row.address ?? undefined,
     isActive: row.is_active,
+    initialCashBase: row.initial_cash_base ?? 0,
   };
 }
 
@@ -81,6 +83,7 @@ export class SupabaseStoreRepository implements IStoreRepository {
         address: store.address ?? null,
         is_production_center: store.isProductionCenter,
         is_active: store.isActive !== false,
+        initial_cash_base: store.initialCashBase ?? 0,
       })
       .select()
       .single();
@@ -95,6 +98,7 @@ export class SupabaseStoreRepository implements IStoreRepository {
     if (store.address !== undefined) updateData.address = store.address;
     if (store.isProductionCenter !== undefined) updateData.is_production_center = store.isProductionCenter;
     if (store.isActive !== undefined) updateData.is_active = store.isActive;
+    if (store.initialCashBase !== undefined) updateData.initial_cash_base = store.initialCashBase;
 
     const { data, error } = await supabase
       .from('stores')

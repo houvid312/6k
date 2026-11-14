@@ -101,7 +101,7 @@ const productionService = new ProductionService(productionRecipeRepo, production
 const demandEstimationService = new DemandEstimationService(demandEstimateRepo, recipeRepo, inventoryRepo, supplyRepo, productRepo, productStoreAssignmentRepo, stockMinimumRepo);
 const alertService = new AlertService(dailyAlertRepo, validationService, physicalCountRepo, supplyRepo, transferRepo);
 const writeoffService = new WriteoffService(writeoffRepo, inventoryRepo, recipeRepo);
-const cashClosingService = new CashClosingService(cashClosingRepo, saleRepo, expenseRepo, alertService, cashOpeningRepo, scheduleRepo, attendanceRepo, workerRepo);
+const cashClosingService = new CashClosingService(cashClosingRepo, saleRepo, expenseRepo, alertService, cashOpeningRepo, scheduleRepo, attendanceRepo, workerRepo, storeRepo);
 const accountingService = new AccountingService(saleRepo, expenseRepo, purchaseRepo, supplyRepo, transferRepo, writeoffRepo);
 const productionPlanningService = new ProductionPlanningService(
   weeklyProductionPlanRepo,

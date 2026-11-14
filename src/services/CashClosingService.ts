@@ -1,6 +1,6 @@
 import { CashClosing, CashOpening, DenominationCount } from '../domain/entities';
 import { ClosingStatus } from '../domain/enums';
-import { ICashClosingRepository, ISaleRepository, IExpenseRepository, ICashOpeningRepository, IScheduleRepository, IAttendanceRepository, IWorkerRepository } from '../domain/interfaces/repositories';
+import { ICashClosingRepository, ISaleRepository, IExpenseRepository, ICashOpeningRepository, IScheduleRepository, IAttendanceRepository, IWorkerRepository, IStoreRepository } from '../domain/interfaces/repositories';
 import { AlertService } from './AlertService';
 import { getRrhhDayOfWeek, toColombiaTimestamp } from '../utils/time';
 
@@ -34,6 +34,7 @@ export class CashClosingService {
     private scheduleRepo?: IScheduleRepository,
     private attendanceRepo?: IAttendanceRepository,
     private workerRepo?: IWorkerRepository,
+    private storeRepo?: IStoreRepository,
   ) {}
 
   /**
@@ -301,8 +302,14 @@ export class CashClosingService {
   }
 
   private async getOpeningBase(storeId: string, date: string): Promise<number> {
-    if (!this.cashOpeningRepo) return 0;
-    const opening = await this.cashOpeningRepo.getByDate(storeId, date);
-    return opening?.total ?? 0;
+    if (this.cashOpeningRepo) {
+      const opening = await this.cashOpeningRepo.getByDate(storeId, date);
+      if (opening !== null) return opening.total;
+    }
+    if (this.storeRepo) {
+      const store = await this.storeRepo.getById(storeId);
+      return store && !store.isProductionCenter ? (store.initialCashBase ?? 0) : 0;
+    }
+    return 0;
   }
 }

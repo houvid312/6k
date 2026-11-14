@@ -23,12 +23,19 @@ const STATUS_CONFIG: Record<ClosingStatus, { label: string; color: string; icon:
   [ClosingStatus.APPROVED]: { label: 'Aprobado', color: '#388E3C', icon: 'check-all' },
 };
 
+function getNextDateStr(dateStr: string): string {
+  const parts = dateStr.split('-');
+  const dt = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  dt.setDate(dt.getDate() + 1);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
 export default function CierreCajaScreen() {
   const theme = useTheme();
   const params = useLocalSearchParams<{ date?: string }>();
   const activeDate = params.date || todayColombia();
   const { cashClosingService, expenseRepo } = useDI();
-  const { selectedStoreId, userRole } = useAppStore();
+  const { selectedStoreId, stores, userRole } = useAppStore();
   const { workers } = useMasterDataStore();
   const { snackbar, showSuccess, showError, hideSnackbar } = useSnackbar();
   const {
@@ -51,6 +58,7 @@ export default function CierreCajaScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [existingClosing, setExistingClosing] = useState<CashClosing | null>(null);
   const [nextDayBase, setNextDayBase] = useState<number | null>(null);
+  const [savedNextDayBase, setSavedNextDayBase] = useState<number | null>(null);
   const [bonusStats, setBonusStats] = useState<Record<string, number>>({});
   const [savingBase, setSavingBase] = useState(false);
 
@@ -104,10 +112,21 @@ export default function CierreCajaScreen() {
           console.error('Error cargando egresos:', err);
         }
 
-        // Auto-load opening base
+        // Auto-load opening base (falls back to store's founding initial base if none registered)
         try {
-          const opening = await cashClosingService.getOpeningByDate(selectedStoreId, activeDate);
-          if (opening) setCashBase(opening.total);
+          const tomorrowStr = getNextDateStr(activeDate);
+          const [opening, tomorrowOpening] = await Promise.all([
+            cashClosingService.getOpeningByDate(selectedStoreId, activeDate),
+            cashClosingService.getOpeningByDate(selectedStoreId, tomorrowStr),
+          ]);
+          const currentStore = stores.find((s) => s.id === selectedStoreId);
+          const fallbackBase = currentStore && !currentStore.isProductionCenter
+            ? (currentStore.initialCashBase ?? 0)
+            : 0;
+          setCashBase(opening ? opening.total : fallbackBase);
+          const existingNextBase = tomorrowOpening ? tomorrowOpening.total : null;
+          setSavedNextDayBase(existingNextBase);
+          setNextDayBase(existingNextBase);
         } catch { /* ignore */ }
 
         if (existing) {
@@ -131,7 +150,7 @@ export default function CierreCajaScreen() {
         setTotalCredit(0);
       }
     })();
-  }, [selectedStoreId, activeDate, cashClosingService, expenseRepo, setBankTotal, setCashBase, setDenomination, setExpenses, setCurrentStore]);
+  }, [selectedStoreId, stores, activeDate, cashClosingService, expenseRepo, setBankTotal, setCashBase, setDenomination, setExpenses, setCurrentStore]);
 
   const handleSubmit = useCallback(async () => {
     setSubmitting(true);
@@ -749,7 +768,7 @@ export default function CierreCajaScreen() {
               🏦 Base para la Próxima Jornada
             </Text>
             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginBottom: 12 }}>
-              Ajusta cuánto efectivo queda en el local como fondo fijo. El excedente entre la base actual ({formatCOP(cashBase)}) y el valor que configures será lo que se consigna a tesorería.
+              Ajusta cuánto efectivo queda en el cajón del local para mañana (base de hoy: {formatCOP(cashBase)}). Si bajas la base, el excedente se consigna a Tesorería; si la subes, se toma refuerzo desde Tesorería (sin generar descuadres en Caja General).
             </Text>
 
             <CurrencyInput
@@ -758,16 +777,31 @@ export default function CierreCajaScreen() {
               label="Base del Día Siguiente"
             />
 
-            {nextDayBase !== null && nextDayBase !== cashBase && (
-              <View style={{ marginTop: 8, padding: 10, backgroundColor: '#1A3A1A', borderRadius: 8 }}>
-                <Text variant="bodySmall" style={{ color: '#81C784' }}>
-                  📤 Se consignará a tesorería: {formatCOP(cashBase - nextDayBase)}
-                </Text>
-                <Text variant="bodySmall" style={{ color: '#FFB74D', marginTop: 4 }}>
-                  💰 Nueva base para mañana: {formatCOP(nextDayBase)}
-                </Text>
-              </View>
-            )}
+            {nextDayBase !== null && nextDayBase !== cashBase && (() => {
+              const delta = nextDayBase - cashBase;
+              const isConsignment = delta < 0;
+              return (
+                <View
+                  style={{
+                    marginTop: 8,
+                    padding: 10,
+                    backgroundColor: isConsignment ? '#1A3A1A' : '#2A2212',
+                    borderRadius: 8,
+                    borderLeftWidth: 3,
+                    borderLeftColor: isConsignment ? '#4CAF50' : '#FFB74D',
+                  }}
+                >
+                  <Text variant="bodySmall" style={{ color: isConsignment ? '#81C784' : '#FFD54F' }}>
+                    {isConsignment
+                      ? `📤 Se consignará excedente a Tesorería (Caja General): ${formatCOP(Math.abs(delta))}`
+                      : `📥 Se tomará refuerzo desde Tesorería (Caja General): ${formatCOP(delta)}`}
+                  </Text>
+                  <Text variant="bodySmall" style={{ color: '#FFB74D', marginTop: 4 }}>
+                    💰 Nueva base en cajón para mañana: {formatCOP(nextDayBase)}
+                  </Text>
+                </View>
+              );
+            })()}
 
             <Button
               mode="contained"
@@ -775,13 +809,10 @@ export default function CierreCajaScreen() {
                 if (nextDayBase === null) return;
                 setSavingBase(true);
                 try {
-                  // Compute tomorrow's date
-                  const parts = activeDate.split('-');
-                  const dt = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-                  dt.setDate(dt.getDate() + 1);
-                  const tomorrowStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+                  const tomorrowStr = getNextDateStr(activeDate);
 
                   await cashClosingService.updateOpeningBase(selectedStoreId, tomorrowStr, nextDayBase);
+                  setSavedNextDayBase(nextDayBase);
                   showSuccess(`Base de apertura para ${formatDate(tomorrowStr)} configurada en ${formatCOP(nextDayBase)}`);
                 } catch (err) {
                   showError(err instanceof Error ? err.message : 'Error al guardar la nueva base');
@@ -790,7 +821,11 @@ export default function CierreCajaScreen() {
                 }
               }}
               loading={savingBase}
-              disabled={savingBase || nextDayBase === null || nextDayBase === cashBase}
+              disabled={
+                savingBase ||
+                nextDayBase === null ||
+                (savedNextDayBase !== null ? nextDayBase === savedNextDayBase : nextDayBase === cashBase)
+              }
               style={{ marginTop: 12, borderRadius: 8 }}
               buttonColor="#388E3C"
               icon="content-save"

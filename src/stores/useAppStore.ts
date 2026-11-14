@@ -47,6 +47,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       isProductionCenter: s.is_production_center,
       address: s.address ?? undefined,
       isActive: s.is_active,
+      initialCashBase: s.initial_cash_base ?? 0,
     }));
 
     const role = get().userRole;

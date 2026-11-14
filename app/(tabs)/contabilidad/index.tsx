@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { View, StyleSheet, Alert, Platform, ScrollView } from 'react-native';
 import { Card, Text, Button, Chip, Divider, IconButton, Portal, Modal, TextInput, useTheme } from 'react-native-paper';
 import { router, useFocusEffect } from 'expo-router';
@@ -9,7 +9,7 @@ import { LoadingIndicator } from '../../../src/components/common/LoadingIndicato
 import { CurrencyInput } from '../../../src/components/common/CurrencyInput';
 import { useDI } from '../../../src/di/providers';
 import { useAppStore } from '../../../src/stores/useAppStore';
-import { Sale, Expense, Purchase, Transfer, CashClosing, CashAuditEntry, DenominationCount, Income, Supply, Product } from '../../../src/domain/entities';
+import { Sale, Expense, Purchase, Transfer, CashClosing, CashAuditEntry, DenominationCount, Income, Supply, Product, Store } from '../../../src/domain/entities';
 import { AccountingPnL } from '../../../src/domain/interfaces/repositories';
 import { DenominationCounter } from '../../../src/components/ventas/DenominationCounter';
 import { InventoryLevel, PaymentMethod, ClosingStatus, UserRole } from '../../../src/domain/enums';
@@ -42,11 +42,17 @@ interface WriteoffValuationRow {
   totalValueCop: number;
 }
 
+function getStoreInitialBase(store?: Pick<Store, 'isProductionCenter' | 'initialCashBase'>): number {
+  if (!store || store.isProductionCenter) return 0;
+  return store.initialCashBase ?? 0;
+}
+
 interface CashAuditRow {
   date: string;
   status: CashClosing['status'] | 'AUDIT' | 'DRAFT';
   source: 'CLOSING' | 'MANUAL';
   openingBase: number;
+  baseChange?: number;
   expectedTotal: number;
   expenses: number;
   theoreticalTotal: number;
@@ -212,6 +218,12 @@ export default function ContabilidadScreen() {
   const isConsolidado = appliedStoreId === 'consolidado';
   const appliedStore = isConsolidado ? undefined : (stores.find((s) => s.id === appliedStoreId) ?? selectedStore);
   const isProductionCenter = !isConsolidado && (appliedStore?.isProductionCenter ?? false);
+  const foundingInitialBase = useMemo(() => {
+    if (isConsolidado) {
+      return stores.reduce((sum, s) => sum + getStoreInitialBase(s), 0);
+    }
+    return getStoreInitialBase(appliedStore);
+  }, [isConsolidado, stores, appliedStore]);
   const initialRange = getYearToDateRange();
   const [rangeStartDraft, setRangeStartDraft] = useState(initialRange.start);
   const [rangeEndDraft, setRangeEndDraft] = useState(initialRange.end);
@@ -252,7 +264,7 @@ export default function ContabilidadScreen() {
   const [ingresos, setIngresos] = useState(0);
   const [egresos, setEgresos] = useState(0);
   const [generalIngresos, setGeneralIngresos] = useState(0);
-  const [generalEgresos, setGeneralEgresos] = useState(0);
+  const [generalEgresos, setGeneralEgresos] = useState(0)
   const [localStoresIncome, setLocalStoresIncome] = useState(0);
   const [salesIncome, setSalesIncome] = useState(0);
   const [fixedExpenses, setFixedExpenses] = useState(0);
@@ -343,6 +355,7 @@ export default function ContabilidadScreen() {
   const [latestTheoreticalBank, setLatestTheoreticalBank] = useState(0);
   const [latestTheoreticalCartera, setLatestTheoreticalCartera] = useState(0);
   const [latestTheoreticalBase, setLatestTheoreticalBase] = useState(0);
+  const [latestBaseMove, setLatestBaseMove] = useState<{ date: string; delta: number } | null>(null);
   const [globalLatestActualTotal, setGlobalLatestActualTotal] = useState(0);
   const [auditBase, setAuditBase] = useState(0);
 
@@ -773,9 +786,11 @@ export default function ContabilidadScreen() {
           saleService.getDailyLedgerSales(appliedStoreId, anchorDate, endDate),
         ]);
 
-        const openingsObj = Object.fromEntries(
-          (openingsRes.data || []).map((o: any) => [o.date, o.total])
-        );
+        const openingsObj: Record<string, number> = {};
+        for (const o of (openingsRes.data || []) as any[]) {
+          openingsObj[o.date] = o.total;
+          openingsObj[`${appliedStoreId}_${o.date}`] = o.total;
+        }
         setOpeningsMap(openingsObj);
 
         const openingsByDate = new Map<string, number>(
@@ -784,6 +799,7 @@ export default function ContabilidadScreen() {
 
         const appliedStore = stores.find(s => s.id === appliedStoreId);
         const isProd = appliedStore?.isProductionCenter ?? false;
+        const storeInitialBase = getStoreInitialBase(appliedStore);
 
         const totalCartera = isProd
           ? credits.filter(c => (c.debtorType === 'LOCAL' || c.storeId === appliedStoreId) && c.balance > 0).reduce((sum, c) => sum + c.balance, 0)
@@ -796,11 +812,9 @@ export default function ContabilidadScreen() {
         setDbCartera(totalCartera);
         setDbCuentasPorPagar(totalCuentasPorPagar);
         setReportClosings(closings.filter(c => c.date >= startDate));
-        let runningCash = 0;
-        let runningBank = 0;
-        let runningCartera = 0;
-        let runningBaseLocal = 0;
-        let previousBase = 0;
+        let runningBaseLocal = storeInitialBase;
+        let prevBaseLocal = storeInitialBase;
+        let recentBaseMove: { date: string; delta: number } | null = null;
 
         const dates = getDatesInRange(anchorDate, endDate);
 
@@ -960,8 +974,11 @@ export default function ContabilidadScreen() {
           const salesTransferBank = effectiveClosingBank;
 
           const registeredOpening = openingsByDate.get(date);
-          const openingBaseVal = openingsByDate.get(date) ?? 100000;
-          const theoreticalBaseToday = registeredOpening !== undefined ? registeredOpening : (isApproved ? openingBaseVal : runningBaseLocal);
+          const baseLocalToday = registeredOpening !== undefined ? registeredOpening : runningBaseLocal;
+          const baseChangeToday = baseLocalToday - prevBaseLocal;
+          if (baseChangeToday !== 0 && date >= startDate) {
+            recentBaseMove = { date, delta: baseChangeToday };
+          }
 
           const generalBankIncomeToday = bankIncomesByDate.get(date) ?? 0;
           const cashAdvancesToday = cashAdvancesByDate.get(date) ?? 0;
@@ -990,16 +1007,18 @@ export default function ContabilidadScreen() {
             sumEgresosGral += grossOutflowToday;
           }
 
-          // Formula transparente y exacta: Debe Haber = (Ingresos acumulados - Egresos acumulados) + Base
-          const theoreticalToday = (cumInflow - cumOutflow) + theoreticalBaseToday;
-          runningBaseLocal = theoreticalBaseToday;
+          // Debe Haber uses the invariant founding base (storeInitialBase); daily base changes shift funds between Base Local and Treasury Cash.
+          const theoreticalToday = (cumInflow - cumOutflow) + storeInitialBase;
+          prevBaseLocal = baseLocalToday;
+          runningBaseLocal = baseLocalToday;
 
           if (audit && date >= startDate) {
             calculatedAudits.push({
               date,
               status: 'AUDIT',
               source: 'MANUAL',
-              openingBase: theoreticalBaseToday,
+              openingBase: baseLocalToday,
+              baseChange: baseChangeToday,
               expectedTotal: grossInflowToday,
               expenses: grossOutflowToday,
               theoreticalTotal: theoreticalToday,
@@ -1021,7 +1040,8 @@ export default function ContabilidadScreen() {
               date,
               status: closing ? closing.status : 'DRAFT',
               source: 'CLOSING',
-              openingBase: theoreticalBaseToday,
+              openingBase: baseLocalToday,
+              baseChange: baseChangeToday,
               expectedTotal: grossInflowToday,
               expenses: grossOutflowToday,
               theoreticalTotal: theoreticalToday,
@@ -1041,7 +1061,7 @@ export default function ContabilidadScreen() {
           }
 
           if (date === dates[dates.length - 1]) {
-            const finalTheoretical = (cumInflow - cumOutflow) + runningBaseLocal;
+            const finalTheoretical = (cumInflow - cumOutflow) + storeInitialBase;
             const bankVal = cumBank;
             const carteraVal = totalCartera;
             const baseVal = runningBaseLocal;
@@ -1051,6 +1071,7 @@ export default function ContabilidadScreen() {
             setLatestTheoreticalBank(bankVal);
             setLatestTheoreticalCartera(carteraVal);
             setLatestTheoreticalBase(baseVal);
+            setLatestBaseMove(recentBaseMove);
           }
         }
 
@@ -1060,7 +1081,8 @@ export default function ContabilidadScreen() {
           setLatestTheoreticalCash(0);
           setLatestTheoreticalBank(0);
           setLatestTheoreticalCartera(0);
-          setLatestTheoreticalBase(0);
+          setLatestTheoreticalBase(storeInitialBase);
+          setLatestBaseMove(null);
         }
         auditRows = calculatedAudits;
       } else {
@@ -1074,12 +1096,26 @@ export default function ContabilidadScreen() {
         const localIncomesOnly = allIncomes.filter(i => i.storeId !== cpStoreId && i.category !== 'Traslado' && i.category !== 'Abono Cartera').reduce((sum, inc) => sum + inc.amount, 0);
         setLocalStoresIncome(totalRevenue + localIncomesOnly);
 
-        const auditsRes = await supabase
-          .from('cash_audit_entries')
-          .select('*')
-          .gte('date', startDate)
-          .lte('date', endDate)
-          .order('date', { ascending: false });
+        const [auditsRes, consolidadoOpeningsRes] = await Promise.all([
+          supabase
+            .from('cash_audit_entries')
+            .select('*')
+            .gte('date', startDate)
+            .lte('date', endDate)
+            .order('date', { ascending: false }),
+          supabase
+            .from('cash_openings')
+            .select('store_id, date, total')
+            .gte('date', startDate)
+            .lte('date', endDate),
+        ]);
+
+        const openingsObj: Record<string, number> = {};
+        for (const o of (consolidadoOpeningsRes.data || []) as any[]) {
+          openingsObj[`${o.store_id}_${o.date}`] = o.total;
+        }
+        setOpeningsMap(openingsObj);
+        const consolidatedInitialBase = stores.reduce((sum, s) => sum + getStoreInitialBase(s), 0);
 
         const rawAudits = (auditsRes.data || []) as any[];
         const auditsByDateMap = new Map<string, CashAuditRow>();
@@ -1152,9 +1188,10 @@ export default function ContabilidadScreen() {
             setLatestTheoreticalCash(Math.max(0, periodIncome - periodExpenses));
             setLatestTheoreticalBank(0);
             setLatestTheoreticalCartera(totalCarteraConsolidada);
-            setLatestTheoreticalBase(300000);
+            setLatestTheoreticalBase(consolidatedInitialBase);
             setGlobalLatestActualTotal(Math.max(0, periodIncome - periodExpenses) + totalCarteraConsolidada);
           }
+          setLatestBaseMove(null);
       }
 
       // Flujo de Entradas estructurado
@@ -1368,7 +1405,7 @@ export default function ContabilidadScreen() {
       if (period === 'hoy' && appliedStoreId !== 'consolidado') {
         try {
           const opening = await cashClosingService.getOpeningByDate(appliedStoreId, today);
-          setOpeningBase(opening?.total ?? 0);
+          setOpeningBase(opening?.total ?? getStoreInitialBase(appliedStore));
 
           const dailySales = await saleService.getDailySummary(appliedStoreId, today);
           setTodayCashSales(dailySales.totalCashAmount ?? dailySales.totalAmount ?? 0);
@@ -1468,7 +1505,9 @@ export default function ContabilidadScreen() {
     ? Math.round((resultadoOperativo / totalIncomeForMargin) * 100)
     : 0;
   const latestCashAudit = cashAuditRows[0];
-  const latestCashAuditTheoretical = (generalIngresos - generalEgresos) + latestTheoreticalBase;
+  const latestCashAuditTheoretical = appliedStoreId !== 'consolidado' && latestCashAudit
+    ? latestCashAudit.theoreticalTotal
+    : (generalIngresos - generalEgresos) + foundingInitialBase;
   const latestCashAuditActual = appliedStoreId === 'consolidado' ? globalLatestActualTotal : (latestCashAudit?.actualTotal ?? latestCashAuditTheoretical);
   const latestCashAuditDiscrepancy = (appliedStoreId === 'consolidado' && latestCashAudit)
     ? latestCashAuditActual - latestCashAuditTheoretical
@@ -1624,7 +1663,7 @@ export default function ContabilidadScreen() {
         : freshCredits.filter(c => c.storeId === appliedStoreId && c.debtorType !== 'LOCAL' && c.balance > 0).reduce((sum, c) => sum + c.balance, 0);
       setAuditCartera(freshTotal);
       // Override base with the actual registered opening for today if it exists
-      if (todayOpening?.total !== undefined && todayOpening.total > 0) {
+      if (todayOpening !== null) {
         setAuditBase(todayOpening.total);
       }
     } catch (err) {
@@ -1636,17 +1675,11 @@ export default function ContabilidadScreen() {
     try {
       const anchorDate = '2020-01-01';
 
-      const [closings, ledgerExpenses, ledgerPurchases, ledgerIncomes, openingsRes, creditPaymentsRes] = await Promise.all([
+      const [closings, ledgerExpenses, ledgerPurchases, ledgerIncomes, creditPaymentsRes] = await Promise.all([
         cashClosingService.getClosingsByDateRange(storeId, anchorDate, targetDate),
         expenseRepo.getByDateRange(storeId, anchorDate, targetDate),
         purchaseRepo.getByDateRange(anchorDate, targetDate, storeId),
         incomeRepo.getByDateRange(storeId, anchorDate, targetDate),
-        supabase
-          .from('cash_openings')
-          .select('total')
-          .eq('store_id', storeId)
-          .eq('date', targetDate)
-          .maybeSingle(),
         supabase
           .from('credit_payments')
           .select('*, credit_entries(debtor_type, store_id)')
@@ -1654,7 +1687,8 @@ export default function ContabilidadScreen() {
           .lte('date', targetDate),
       ]);
 
-      const isProd = stores.find((s) => s.id === storeId)?.isProductionCenter ?? false;
+      const targetStore = stores.find((s) => s.id === storeId);
+      const isProd = targetStore?.isProductionCenter ?? false;
 
       const approvedClosings = closings.filter(c => c.status === ClosingStatus.APPROVED || c.status === ClosingStatus.CONFIRMED);
       const salesInflow = approvedClosings.reduce((sum, c) => sum + c.expectedTotal, 0);
@@ -1686,14 +1720,15 @@ export default function ContabilidadScreen() {
       const directPurchases = ledgerPurchases.reduce((sum, p) => sum + p.priceCOP, 0);
 
       const totalOutflow = fixedClosingExpenses + filteredExpenses + directPurchases;
-      const baseValue = openingsRes.data?.total ?? (latestTheoreticalBase > 0 ? latestTheoreticalBase : 0);
+      // Debe Haber always anchors to the invariant founding base of the store
+      const baseValue = getStoreInitialBase(targetStore);
 
       return (totalInflow - totalOutflow) + baseValue;
     } catch (err) {
       console.error('Error calculating theoretical total:', err);
       return 0;
     }
-  }, [cashClosingService, expenseRepo, purchaseRepo, incomeRepo, latestTheoreticalBase]);
+  }, [cashClosingService, expenseRepo, purchaseRepo, incomeRepo, creditRepo, stores]);
 
   const handleSaveCashAudit = useCallback(async () => {
     if (!appliedStoreId) return;
@@ -1810,12 +1845,14 @@ export default function ContabilidadScreen() {
     auditDenominations,
     auditBankTotal,
     auditCartera,
+    auditBase,
     auditNotes,
     cashClosingService,
     saleService,
     expenseRepo,
     purchaseRepo,
     cashAuditRepo,
+    calculateLiveTheoreticalTotal,
     loadData,
   ]);
 
@@ -1826,7 +1863,8 @@ export default function ContabilidadScreen() {
     setClosingExpenses(closing.expenses);
     setClosingDate(closing.date);
     setClosingExpected(closing.expectedTotal);
-    setClosingOpeningBase(100000);
+    const closingStore = stores.find((s) => s.id === closing.storeId);
+    setClosingOpeningBase(getStoreInitialBase(closingStore));
     setClosingCreditSales(0);
     try {
       const [opening, dailySales] = await Promise.all([
@@ -1842,7 +1880,7 @@ export default function ContabilidadScreen() {
     } catch (err) {
       console.warn('Error fetching opening base/credits for closing approval:', err);
     }
-  }, [cashClosingService, saleService]);
+  }, [cashClosingService, saleService, stores]);
 
   const handleSaveAndApproveClosing = useCallback(async () => {
     if (!approvingClosing) return;
@@ -2347,7 +2385,7 @@ export default function ContabilidadScreen() {
                       </Text>
                       <View style={{ flexDirection: 'row', justifyContent: 'space-between', flexWrap: 'wrap' }}>
                         <Text variant="bodySmall" style={{ color: '#aaa', marginRight: 8 }}>
-                          Efectivo: <Text style={{ color: '#FFF', fontWeight: 'bold' }}>{formatCOP(latestTheoreticalCash)}</Text>
+                          Efectivo (Tesorería): <Text style={{ color: '#FFF', fontWeight: 'bold' }}>{formatCOP(latestTheoreticalCash)}</Text>
                         </Text>
                         <Text variant="bodySmall" style={{ color: '#aaa', marginRight: 8 }}>
                           Bancos: <Text style={{ color: '#388E3C', fontWeight: 'bold' }}>{formatCOP(latestTheoreticalBank)}</Text>
@@ -2366,6 +2404,26 @@ export default function ContabilidadScreen() {
                           </Text>
                         )}
                       </View>
+                      {!isProductionCenter && (latestTheoreticalBase !== foundingInitialBase || (latestBaseMove !== null && latestBaseMove.delta !== 0)) && (
+                        <View style={{ marginTop: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#2C2C2C' }}>
+                          {latestTheoreticalBase !== foundingInitialBase && (
+                            <Text variant="bodySmall" style={{ color: '#90CAF9', fontSize: 11 }}>
+                              🏦 Base inicial fija en Debe Haber: {formatCOP(foundingInitialBase)} · Cajón hoy: {formatCOP(latestTheoreticalBase)} (
+                              {latestTheoreticalBase < foundingInitialBase
+                                ? `${formatCOP(foundingInitialBase - latestTheoreticalBase)} consignado en Efectivo/Tesorería`
+                                : `${formatCOP(latestTheoreticalBase - foundingInitialBase)} tomado de Efectivo/Tesorería`}
+                              )
+                            </Text>
+                          )}
+                          {latestBaseMove !== null && latestBaseMove.delta !== 0 && (
+                            <Text variant="bodySmall" style={{ color: '#B0BEC5', fontSize: 11, marginTop: 2 }}>
+                              {latestBaseMove.delta < 0
+                                ? `📤 Último ajuste (${formatDate(latestBaseMove.date)}): se consignaron ${formatCOP(Math.abs(latestBaseMove.delta))} del cajón a Tesorería.`
+                                : `📥 Último ajuste (${formatDate(latestBaseMove.date)}): se tomaron ${formatCOP(latestBaseMove.delta)} de Tesorería para reforzar cajón.`}
+                            </Text>
+                          )}
+                        </View>
+                      )}
                     </Card.Content>
                   </Card>
                 </>
@@ -2377,12 +2435,12 @@ export default function ContabilidadScreen() {
                       Caja General (Fuerte + Cuenta + Cartera)
                     </Text>
                     <Text variant="bodySmall" style={styles.txInfoText}>
-                      Libro diario acumulativo. Cada conteo real reportado reajusta la base para el dia siguiente. La cartera se computa como valor positivo.
+                      Libro diario acumulativo. La base inicial de la sede permanece fija en el Debe Haber; los ajustes de base diarios solo trasladan efectivo entre el cajón y Tesorería.
                     </Text>
                     <View style={styles.txRow}>
-                      <Text variant="bodySmall">Base Inicial (Ayer)</Text>
+                      <Text variant="bodySmall">Base Local (Cajón del día)</Text>
                       <Text variant="bodySmall" style={{ fontWeight: '600' }}>
-                        {latestCashAudit ? formatCOP(latestCashAudit.openingBase) : '$0'}
+                        {latestCashAudit ? formatCOP(latestCashAudit.openingBase) : formatCOP(foundingInitialBase)}
                       </Text>
                     </View>
                     <View style={styles.txRow}>
@@ -2467,6 +2525,13 @@ export default function ContabilidadScreen() {
                             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}>
                               Total Conteo (HAY): {formatCOP(row.actualTotal)}
                             </Text>
+                            {row.baseChange !== undefined && row.baseChange !== 0 ? (
+                              <Text variant="bodySmall" style={{ color: row.baseChange < 0 ? '#81C784' : '#FFB74D', fontSize: 11, marginTop: 3 }}>
+                                {row.baseChange < 0
+                                  ? `📤 Base local bajó ${formatCOP(Math.abs(row.baseChange))} → consignado a Tesorería`
+                                  : `📥 Base local subió ${formatCOP(row.baseChange)} ← refuerzo desde Tesorería`}
+                              </Text>
+                            ) : null}
                             {row.notes ? (
                               <Text variant="bodySmall" style={{ color: '#DDBB99', fontStyle: 'italic', marginTop: 4 }}>
                                 Nota: {row.notes}
@@ -2510,7 +2575,8 @@ export default function ContabilidadScreen() {
               ) : reportClosings.map((closing) => {
                 const statusColor = closing.status === ClosingStatus.APPROVED ? '#388E3C' : (closing.status === ClosingStatus.CONFIRMED ? '#1976D2' : '#F57C00');
                 const statusText = closing.status === ClosingStatus.APPROVED ? 'Aprobado' : (closing.status === ClosingStatus.CONFIRMED ? 'Pendiente' : 'Borrador');
-                const closingOpeningBase = openingsMap[closing.date] ?? 100000;
+                const closingStore = stores.find((s) => s.id === closing.storeId);
+                const closingOpeningBase = openingsMap[`${closing.storeId}_${closing.date}`] ?? openingsMap[closing.date] ?? getStoreInitialBase(closingStore);
                 return (
                   <Card key={closing.id} style={styles.txCard} mode="elevated">
                     <Card.Content>
@@ -2791,7 +2857,7 @@ export default function ContabilidadScreen() {
 
               {(() => {
                 const netCashFlow = generalIngresos - generalEgresos;
-                const baseVigente = appliedStoreId === 'consolidado' ? 0 : latestTheoreticalBase;
+                const baseVigente = foundingInitialBase;
                 const debeHaberCajaGeneral = netCashFlow + baseVigente;
                 const totalPatrimonioCajaMasStock = debeHaberCajaGeneral + inventoryAssetValue;
 
@@ -2866,10 +2932,10 @@ export default function ContabilidadScreen() {
                       </View>
                     )}
 
-                    {appliedStoreId !== 'consolidado' && baseVigente > 0 && (
+                    {baseVigente > 0 && (
                       <View style={[styles.txRow, { paddingLeft: 8 }]}>
                         <Text variant="bodySmall" style={{ color: '#ccc' }}>
-                          3. (+) Base de Apertura de Caja vigente (sumada en el Debe Haber):
+                          {`3. (+) Base Inicial de Caja ${appliedStoreId === 'consolidado' ? 'de las sedes' : 'fundacional'} (sumada en el Debe Haber):`}
                         </Text>
                         <Text variant="bodySmall" style={{ fontWeight: '600', color: '#81C784' }}>
                           +{formatCOP(baseVigente)}
@@ -2981,7 +3047,7 @@ export default function ContabilidadScreen() {
                         </View>
                         <View style={styles.txRow}>
                           <Text variant="bodySmall" style={{ color: '#80CBC4', flex: 1, paddingRight: 8 }}>
-                            💵 Dinero Líquido Teórico Disponible (Efectivo + Bancos + Base):
+                            💵 Dinero Líquido Teórico Disponible (Tesorería + Bancos + Base Local):
                           </Text>
                           <Text variant="bodySmall" style={{ fontWeight: '700', color: '#4DD0E1' }}>
                             {formatCOP(dineroLiquidoReal)}
