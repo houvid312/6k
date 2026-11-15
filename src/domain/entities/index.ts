@@ -34,6 +34,7 @@ export type { Customer } from './Customer';
 export type { Income } from './Income';
 export type { InventoryAdjustment } from './InventoryAdjustment';
 export type {
+  PlanDemandSource,
   WeeklyProductionPlan,
   WeeklyProductionPlanItem,
   PlannedRecipeRequirement,

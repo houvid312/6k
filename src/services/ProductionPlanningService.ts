@@ -1,4 +1,5 @@
 import {
+  PlanDemandSource,
   WeeklyProductionPlan,
   WeeklyProductionPlanItem,
   WeeklyPlanCalculationResult,
@@ -18,8 +19,10 @@ import {
   IStockMinimumRepository,
   IProductRepository,
   IProductStoreAssignmentRepository,
+  ITransferRepository,
 } from '../domain/interfaces/repositories';
 import { InventoryLevel } from '../domain/enums';
+import { todayColombia, toISODateTZ } from '../utils/dates';
 
 const DAY_NAMES: Record<number, string> = {
   1: 'Lunes',
@@ -31,6 +34,36 @@ const DAY_NAMES: Record<number, string> = {
   0: 'Domingo',
   7: 'Domingo',
 };
+
+function shiftDateDays(dateStr: string, deltaDays: number): string {
+  const parts = dateStr.split('-');
+  const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+  d.setDate(d.getDate() + deltaDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getMondayOfDate(dateStr: string): string {
+  const parts = dateStr.split('-');
+  const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+  const day = d.getDay();
+  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
+  d.setDate(diff);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${dd}`;
+}
+
+interface SupplyTransferStats {
+  grams4w: number;
+  grams8w: number;
+  avgWeeklyBags4w: number;
+  avgWeeklyBags8w: number;
+  peakWeeklyBags: number;
+}
 
 export class ProductionPlanningService {
   constructor(
@@ -44,13 +77,116 @@ export class ProductionPlanningService {
     private stockMinimumRepo: IStockMinimumRepository,
     private productRepo: IProductRepository,
     private productStoreAssignmentRepo: IProductStoreAssignmentRepository,
+    private transferRepo?: ITransferRepository,
   ) {}
 
+  private computeRecipeBatchMetrics(
+    demandedGrams: number,
+    currentStock: number,
+    minGrams: number,
+    outputGrams: number,
+    outputBags: number,
+    prepTime: number,
+  ) {
+    // Clamp negative DB stock to 0 so unlogged past production never inflates next week's batches
+    const effectiveStock = Math.max(0, currentStock);
+    const totalNeeded = demandedGrams + minGrams;
+    const targetNetGrams = Math.max(0, totalNeeded - effectiveStock);
+
+    let batches = 0;
+    let bags = 0;
+    if (targetNetGrams > 0) {
+      batches = Math.ceil((targetNetGrams / outputGrams) * 10) / 10;
+      if (batches < 1) batches = 1;
+      bags = Math.ceil(batches * outputBags);
+    }
+    const estMins = Math.round(batches * prepTime);
+
+    return {
+      totalNeeded: Math.round(totalNeeded),
+      targetNetGrams: Math.round(targetNetGrams),
+      batches,
+      bags,
+      estMins,
+    };
+  }
+
+  private async buildTransferStatsMap(
+    cpStoreId: string,
+    activeSuppliesMap: Map<string, Supply>,
+  ): Promise<Map<string, SupplyTransferStats>> {
+    const statsMap = new Map<string, SupplyTransferStats>();
+    if (!this.transferRepo) return statsMap;
+
+    const todayStr = todayColombia();
+    const from56Date = shiftDateDays(todayStr, -55);
+    const from28Date = shiftDateDays(todayStr, -27);
+    const transfers = await this.transferRepo.getReceivedByOrigin(cpStoreId, from56Date, todayStr);
+
+    const accMap = new Map<
+      string,
+      { grams4w: number; grams8w: number; bags4w: number; bags8w: number; weeklyBags: Map<string, number> }
+    >();
+
+    for (const tr of transfers) {
+      const rawDate = tr.receivedAt || tr.createdAt || tr.orderDate;
+      if (!rawDate) continue;
+      const dt = new Date(rawDate.includes('T') ? rawDate : `${rawDate}T12:00:00-05:00`);
+      const colDate = Number.isNaN(dt.getTime()) ? rawDate.slice(0, 10) : toISODateTZ(dt);
+      const weekKey = getMondayOfDate(colDate);
+      const isLast4w = colDate >= from28Date;
+
+      for (const item of tr.items) {
+        const bags = item.bagsToSend || 0;
+        if (bags <= 0) continue;
+        const gpb = item.gramsPerBagSnapshot || activeSuppliesMap.get(item.supplyId)?.gramsPerBag || 500;
+        const grams = bags * gpb;
+
+        let entry = accMap.get(item.supplyId);
+        if (!entry) {
+          entry = { grams4w: 0, grams8w: 0, bags4w: 0, bags8w: 0, weeklyBags: new Map() };
+          accMap.set(item.supplyId, entry);
+        }
+
+        entry.grams8w += grams;
+        entry.bags8w += bags;
+        entry.weeklyBags.set(weekKey, (entry.weeklyBags.get(weekKey) ?? 0) + bags);
+
+        if (isLast4w) {
+          entry.grams4w += grams;
+          entry.bags4w += bags;
+        }
+      }
+    }
+
+    for (const [supplyId, acc] of accMap.entries()) {
+      const peakWeeklyBags = acc.weeklyBags.size > 0 ? Math.max(...acc.weeklyBags.values()) : 0;
+      statsMap.set(supplyId, {
+        grams4w: acc.grams4w,
+        grams8w: acc.grams8w,
+        avgWeeklyBags4w: Math.round((acc.bags4w / 4) * 10) / 10,
+        avgWeeklyBags8w: Math.round((acc.bags8w / 8) * 10) / 10,
+        peakWeeklyBags: Math.round(peakWeeklyBags * 10) / 10,
+      });
+    }
+
+    return statsMap;
+  }
+
   /**
-   * Calcula el Plan Maestro de Producción y Compras Semanal agregando la demanda
-   * de todos los locales, descontando stock de planta y distribuyendo cronograma.
+   * Calcula el Plan Maestro de Producción y Compras Semanal según la fuente elegida
+   * (consumo real por traslados de las últimas 4 u 8 semanas, o demanda teórica estimada),
+   * descontando stock positivo de planta y distribuyendo cronograma.
    */
-  async calculateWeeklyPlan(weekStartDate: string): Promise<WeeklyPlanCalculationResult> {
+  async calculateWeeklyPlan(
+    weekStartDate: string,
+    options?: { source?: PlanDemandSource; growthBufferPct?: number },
+  ): Promise<WeeklyPlanCalculationResult> {
+    const requestedSource: PlanDemandSource = options?.source ?? 'real_4w';
+    const effectiveSource: PlanDemandSource =
+      requestedSource !== 'estimated' && !this.transferRepo ? 'estimated' : requestedSource;
+    const growthBufferPct = options?.growthBufferPct ?? 0;
+    const growthFactor = 1 + growthBufferPct / 100;
     const allStores = await this.storeRepo.getAll();
     const cpStore = allStores.find((s) => s.isProductionCenter);
     const localStores = allStores.filter((s) => !s.isProductionCenter);
@@ -66,6 +202,7 @@ export class ProductionPlanningService {
       cpProcessedStock,
       cpRawStock,
       cpMinimums,
+      transferStatsMap,
     ] = await Promise.all([
       this.productionRecipeRepo.getActive(),
       this.supplyRepo.getAll(true),
@@ -73,7 +210,14 @@ export class ProductionPlanningService {
       this.inventoryRepo.getByStore(cpStore.id, InventoryLevel.PROCESSED),
       this.inventoryRepo.getByStore(cpStore.id, InventoryLevel.RAW),
       this.stockMinimumRepo.getByStoreAndLevel(cpStore.id, InventoryLevel.PROCESSED),
-    ]);
+      Promise.resolve([] as Supply[]), // placeholder for parallel tuple clarity below
+    ]).then(async ([recipes, supplies, products, procStock, rawStock, mins]) => {
+      const supMap = new Map<string, Supply>(
+        supplies.filter((s) => s.isActive !== false).map((s) => [s.id, s]),
+      );
+      const tStats = await this.buildTransferStatsMap(cpStore.id, supMap);
+      return [recipes, supplies, products, procStock, rawStock, mins, tStats] as const;
+    });
 
     const activeSuppliesMap = new Map<string, Supply>(
       allSupplies.filter((s) => s.isActive !== false).map((s) => [s.id, s])
@@ -91,76 +235,73 @@ export class ProductionPlanningService {
       cpMinimums.map((m) => [m.supplyId, m.minimumGrams])
     );
 
-    // 1. Calcular demanda semanal agregada de insumos procesados (Días 1 a 7)
-    // Map: supplyId -> gramos totales requeridos por todos los locales
+    // 1. Calcular demanda semanal agregada de insumos procesados
+    // Map: supplyId -> gramos totales requeridos para la semana
     const weeklyProcessedDemandMap = new Map<string, number>();
-    // Map: dayOfWeek -> Map: supplyId -> gramos requeridos ese día
-    const dailyProcessedDemandMap = new Map<number, Map<string, number>>();
     let totalDemandedPortions = 0;
+    let totalWeeklyAvgUnits = 0;
 
-    for (let day = 0; day <= 6; day++) {
-      dailyProcessedDemandMap.set(day, new Map<string, number>());
-    }
+    if (effectiveSource === 'estimated') {
+      for (const store of localStores) {
+        const assignedProductIds = new Set(
+          await this.productStoreAssignmentRepo.getProductIdsByStore(store.id)
+        );
 
-    for (const store of localStores) {
-      const assignedProductIds = new Set(
-        await this.productStoreAssignmentRepo.getProductIdsByStore(store.id)
-      );
+        for (let day = 0; day <= 6; day++) {
+          const estimates = await this.demandRepo.getByStoreAndDay(store.id, day);
 
-      for (let day = 0; day <= 6; day++) {
-        const estimates = await this.demandRepo.getByStoreAndDay(store.id, day);
-        const dayDemand = dailyProcessedDemandMap.get(day)!;
+          for (const est of estimates) {
+            if (!globallyActiveProductIds.has(est.productId) || !assignedProductIds.has(est.productId)) {
+              continue;
+            }
+            if (est.estimatedPortions <= 0) continue;
 
-        for (const est of estimates) {
-          if (!globallyActiveProductIds.has(est.productId) || !assignedProductIds.has(est.productId)) {
-            continue;
-          }
-          if (est.estimatedPortions <= 0) continue;
+            const portions = est.estimatedPortions * growthFactor;
+            totalDemandedPortions += portions;
 
-          totalDemandedPortions += est.estimatedPortions;
+            // Si es pizza, sumar requerimiento de masa procesada (75g por porcion de familiar, 150g si es diamante)
+            const product = productMap.get(est.productId);
+            if (product && product.category === 'PIZZA') {
+              const isDiamante = product.name.toLowerCase().includes('diamante');
+              const masaSupplyId = isDiamante
+                ? '00000000-0000-0000-0002-000000000203' // Masa Diamante
+                : '00000000-0000-0000-0002-000000000201'; // Masa Familiar (75g por porcion)
+              const masaGrams = (isDiamante ? 150 : 75) * portions;
+              weeklyProcessedDemandMap.set(
+                masaSupplyId,
+                (weeklyProcessedDemandMap.get(masaSupplyId) ?? 0) + masaGrams
+              );
+            }
 
-          // Si es pizza, sumar requerimiento de masa procesada (75g por porcion de familiar, 150g si es diamante)
-          const product = productMap.get(est.productId);
-          if (product && product.category === 'PIZZA') {
-            const isDiamante = product.name.toLowerCase().includes('diamante');
-            const masaSupplyId = isDiamante
-              ? '00000000-0000-0000-0002-000000000203' // Masa Diamante
-              : '00000000-0000-0000-0002-000000000201'; // Masa Familiar (75g por porcion)
-            const masaGrams = (isDiamante ? 150 : 75) * est.estimatedPortions;
-            weeklyProcessedDemandMap.set(
-              masaSupplyId,
-              (weeklyProcessedDemandMap.get(masaSupplyId) ?? 0) + masaGrams
-            );
-            dayDemand.set(
-              masaSupplyId,
-              (dayDemand.get(masaSupplyId) ?? 0) + masaGrams
-            );
-          }
+            const salesRecipe = await this.recipeRepo.getByProductId(est.productId);
+            if (!salesRecipe) continue;
 
-          const salesRecipe = await this.recipeRepo.getByProductId(est.productId);
-          if (!salesRecipe) continue;
-
-          for (const ingredient of salesRecipe.ingredients) {
-            const grams = ingredient.gramsPerPortion * est.estimatedPortions;
-            // Sumar a la semana
-            weeklyProcessedDemandMap.set(
-              ingredient.supplyId,
-              (weeklyProcessedDemandMap.get(ingredient.supplyId) ?? 0) + grams
-            );
-            // Sumar al día
-            dayDemand.set(
-              ingredient.supplyId,
-              (dayDemand.get(ingredient.supplyId) ?? 0) + grams
-            );
+            for (const ingredient of salesRecipe.ingredients) {
+              const grams = ingredient.gramsPerPortion * portions;
+              weeklyProcessedDemandMap.set(
+                ingredient.supplyId,
+                (weeklyProcessedDemandMap.get(ingredient.supplyId) ?? 0) + grams
+              );
+            }
           }
         }
       }
+      totalDemandedPortions = Math.round(totalDemandedPortions);
+    } else {
+      const weeksInWindow = effectiveSource === 'real_4w' ? 4 : 8;
+      for (const [supplyId, stats] of transferStatsMap.entries()) {
+        const windowGrams = effectiveSource === 'real_4w' ? stats.grams4w : stats.grams8w;
+        const avgGrams = (windowGrams / weeksInWindow) * growthFactor;
+        const avgUnits = effectiveSource === 'real_4w' ? stats.avgWeeklyBags4w : stats.avgWeeklyBags8w;
+        weeklyProcessedDemandMap.set(supplyId, avgGrams);
+        totalWeeklyAvgUnits += avgUnits * growthFactor;
+      }
+      totalWeeklyAvgUnits = Math.round(totalWeeklyAvgUnits * 10) / 10;
     }
 
     // 2. Calcular lotes necesarios por receta de producción (MPS)
     const plannedRecipes: PlannedRecipeRequirement[] = [];
     const plannedBatchesPerRecipe = new Map<string, number>();
-    let totalEstimatedMinutes = 0;
 
     for (const pr of productionRecipes) {
       const supply = activeSuppliesMap.get(pr.supplyId);
@@ -169,40 +310,33 @@ export class ProductionPlanningService {
       const minGrams = cpMinMap.get(pr.supplyId) ?? 0;
       const currentStock = cpProcessedStockMap.get(pr.supplyId) ?? 0;
 
-      const totalNeeded = demandedGrams + minGrams;
-      const targetNetGrams = Math.max(0, totalNeeded - currentStock);
-
       const outputGrams = pr.outputGrams > 0 ? pr.outputGrams : 1000;
       const outputBags = pr.outputBags > 0 ? pr.outputBags : 1;
       const prepTime = pr.prepTimeMinutes && pr.prepTimeMinutes > 0 ? pr.prepTimeMinutes : 30;
       const shelfLife = pr.shelfLifeDays && pr.shelfLifeDays > 0 ? pr.shelfLifeDays : 3;
 
-      let batches = 0;
-      let bags = 0;
+      const batchMetrics = this.computeRecipeBatchMetrics(
+        demandedGrams,
+        currentStock,
+        minGrams,
+        outputGrams,
+        outputBags,
+        prepTime,
+      );
 
-      if (targetNetGrams > 0) {
-        batches = Math.ceil((targetNetGrams / outputGrams) * 10) / 10;
-        // Si es muy pequeño pero hay demanda, al menos 1 lote
-        if (batches < 1 && targetNetGrams > 0) batches = 1;
-        bags = Math.ceil(batches * outputBags);
-      }
-
-      plannedBatchesPerRecipe.set(pr.id, batches);
-      const estMins = Math.round(batches * prepTime);
-      totalEstimatedMinutes += estMins;
+      plannedBatchesPerRecipe.set(pr.id, batchMetrics.batches);
 
       // Sugerencia inteligente de días de producción basada en perecibilidad
       let suggestedDays: number[] = [1, 4]; // Default: Lunes y Jueves
       if (shelfLife >= 5) {
-        // Larga vida útil: producir al inicio de semana
         suggestedDays = [1, 2]; // Lunes o Martes
       } else if (shelfLife >= 3) {
-        // Vida media: repartir entre Lunes/Martes y Jueves
         suggestedDays = [2, 4]; // Martes y Jueves
       } else {
-        // Muy perecedero (masas frescas, aguacates): producir justo antes de días pico
         suggestedDays = [3, 5]; // Miércoles y Viernes
       }
+
+      const tStats = transferStatsMap.get(pr.supplyId);
 
       plannedRecipes.push({
         recipeId: pr.id,
@@ -214,15 +348,63 @@ export class ProductionPlanningService {
         prepTimeMinutes: prepTime,
         shelfLifeDays: shelfLife,
         weeklyDemandedGrams: Math.round(demandedGrams),
-        totalNeededGrams: Math.round(totalNeeded),
+        totalNeededGrams: batchMetrics.totalNeeded,
         currentStockGrams: Math.round(currentStock),
-        targetNetGrams: Math.round(targetNetGrams),
-        calculatedBatches: batches,
-        calculatedBags: bags,
-        totalEstMinutes: estMins,
+        targetNetGrams: batchMetrics.targetNetGrams,
+        calculatedBatches: batchMetrics.batches,
+        calculatedBags: batchMetrics.bags,
+        totalEstMinutes: batchMetrics.estMins,
         suggestedDays,
+        avgWeeklyBags4w: tStats?.avgWeeklyBags4w,
+        avgWeeklyBags8w: tStats?.avgWeeklyBags8w,
+        peakWeeklyBags: tStats?.peakWeeklyBags,
       });
     }
+
+    // 2b. Propagar demanda 1 nivel hacia recetas intermedias (ej. Masa 40 Libras <- Estirados)
+    if (effectiveSource !== 'estimated') {
+      const derivedProcessedDemand = new Map<string, number>();
+      for (const pr of productionRecipes) {
+        const childBatches = plannedBatchesPerRecipe.get(pr.id) ?? 0;
+        if (childBatches <= 0) continue;
+        for (const input of pr.inputs) {
+          const inputSupply = activeSuppliesMap.get(input.supplyId);
+          if (inputSupply && inputSupply.category === 'PROCESSED') {
+            derivedProcessedDemand.set(
+              input.supplyId,
+              (derivedProcessedDemand.get(input.supplyId) ?? 0) + childBatches * input.gramsRequired,
+            );
+          }
+        }
+      }
+
+      for (const req of plannedRecipes) {
+        if (req.weeklyDemandedGrams > 0) continue;
+        const derivedGrams = derivedProcessedDemand.get(req.supplyId) ?? 0;
+        if (derivedGrams <= 0) continue;
+
+        const minGrams = cpMinMap.get(req.supplyId) ?? 0;
+        const currentStock = cpProcessedStockMap.get(req.supplyId) ?? 0;
+        const batchMetrics = this.computeRecipeBatchMetrics(
+          derivedGrams,
+          currentStock,
+          minGrams,
+          req.outputGrams,
+          req.outputBags,
+          req.prepTimeMinutes,
+        );
+
+        req.weeklyDemandedGrams = Math.round(derivedGrams);
+        req.totalNeededGrams = batchMetrics.totalNeeded;
+        req.targetNetGrams = batchMetrics.targetNetGrams;
+        req.calculatedBatches = batchMetrics.batches;
+        req.calculatedBags = batchMetrics.bags;
+        req.totalEstMinutes = batchMetrics.estMins;
+        plannedBatchesPerRecipe.set(req.recipeId, batchMetrics.batches);
+      }
+    }
+
+    const totalEstimatedMinutes = plannedRecipes.reduce((sum, r) => sum + r.totalEstMinutes, 0);
 
     // 3. Calcular Requerimientos de Compra de Materia Prima (RAW MRP con distribución por días)
     const requiredRawGramsMap = new Map<string, number>();
@@ -366,7 +548,10 @@ export class ProductionPlanningService {
 
     return {
       weekStartDate,
+      demandSource: effectiveSource,
+      growthBufferPct,
       totalDemandedPortions,
+      totalWeeklyAvgUnits,
       totalEstimatedMinutes,
       totalEstimatedHours: Math.round((totalEstimatedMinutes / 60) * 10) / 10,
       plannedRecipes,
@@ -383,6 +568,7 @@ export class ProductionPlanningService {
     plannedRecipes: PlannedRecipeRequirement[],
     weekStartDate: string,
     totalDemandedPortions = 0,
+    meta?: { demandSource?: PlanDemandSource; growthBufferPct?: number; totalWeeklyAvgUnits?: number },
   ): Promise<WeeklyPlanCalculationResult> {
     const allStores = await this.storeRepo.getAll();
     const cpStore = allStores.find((s) => s.isProductionCenter);
@@ -563,7 +749,10 @@ export class ProductionPlanningService {
 
     return {
       weekStartDate,
+      demandSource: meta?.demandSource,
+      growthBufferPct: meta?.growthBufferPct,
       totalDemandedPortions,
+      totalWeeklyAvgUnits: meta?.totalWeeklyAvgUnits,
       totalEstimatedMinutes,
       totalEstimatedHours: Math.round((totalEstimatedMinutes / 60) * 10) / 10,
       plannedRecipes: updatedRecipes,

@@ -114,6 +114,7 @@ const productionPlanningService = new ProductionPlanningService(
   stockMinimumRepo,
   productRepo,
   productStoreAssignmentRepo,
+  transferRepo,
 );
 
 export const container = {

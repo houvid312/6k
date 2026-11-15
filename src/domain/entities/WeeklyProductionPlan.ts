@@ -1,3 +1,5 @@
+export type PlanDemandSource = 'real_4w' | 'real_8w' | 'estimated';
+
 export interface WeeklyProductionPlanItem {
   id: string;
   planId: string;
@@ -45,6 +47,9 @@ export interface PlannedRecipeRequirement {
   calculatedBags: number;
   totalEstMinutes: number;
   suggestedDays: number[]; // Días de la semana recomendados para producir
+  avgWeeklyBags4w?: number; // Referencia promedio semanal real últimas 4 semanas (en bolsas/unidades)
+  avgWeeklyBags8w?: number; // Referencia promedio semanal real últimas 8 semanas (en bolsas/unidades)
+  peakWeeklyBags?: number; // Pico semanal observado en la ventana de 8 semanas
 }
 
 export interface RawPurchaseRequirement {
@@ -67,7 +72,10 @@ export interface RawPurchaseRequirement {
 
 export interface WeeklyPlanCalculationResult {
   weekStartDate: string;
+  demandSource?: PlanDemandSource;
+  growthBufferPct?: number;
   totalDemandedPortions: number;
+  totalWeeklyAvgUnits?: number;
   totalEstimatedMinutes: number;
   totalEstimatedHours: number;
   plannedRecipes: PlannedRecipeRequirement[];

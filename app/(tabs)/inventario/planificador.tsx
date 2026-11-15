@@ -21,6 +21,7 @@ import { useAppStore } from '../../../src/stores/useAppStore';
 import { useSnackbar } from '../../../src/hooks';
 import { UserRole } from '../../../src/domain/enums';
 import {
+  PlanDemandSource,
   WeeklyPlanCalculationResult,
   PlannedRecipeRequirement,
   RawPurchaseRequirement,
@@ -113,6 +114,8 @@ export default function PlanificadorSemanalScreen() {
   const [completedItemsMap, setCompletedItemsMap] = useState<Record<string, boolean>>({});
   const [completedPurchasesMap, setCompletedPurchasesMap] = useState<Record<string, boolean>>({});
   const [purchasesDayFilter, setPurchasesDayFilter] = useState<number | null>(null); // null = Toda la semana
+  const [demandSource, setDemandSource] = useState<PlanDemandSource>('real_4w');
+  const [growthBufferPct, setGrowthBufferPct] = useState<number>(0);
   const [isDirty, setIsDirty] = useState(false);
 
   const isFrozenPlan = useMemo(() => {
@@ -146,6 +149,8 @@ export default function PlanificadorSemanalScreen() {
             const parsed = JSON.parse(existing.notes);
             if (parsed.snapshot && Array.isArray(parsed.snapshot.plannedRecipes)) {
               setCalcResult(parsed.snapshot);
+              setDemandSource(parsed.snapshot.demandSource ?? 'estimated');
+              setGrowthBufferPct(parsed.snapshot.growthBufferPct ?? 0);
               snapshotLoaded = true;
             }
             if (Array.isArray(parsed.completedPurchases)) {
@@ -162,9 +167,14 @@ export default function PlanificadorSemanalScreen() {
         setCompletedPurchasesMap({});
       }
 
-      // Si no habia snapshot guardado, calculamos la proyeccion en vivo
+      // Si no habia snapshot guardado, calculamos la proyeccion en vivo con consumo real (4 sem)
       if (!snapshotLoaded) {
-        const result = await productionPlanningService.calculateWeeklyPlan(currentWeekMonday);
+        setDemandSource('real_4w');
+        setGrowthBufferPct(0);
+        const result = await productionPlanningService.calculateWeeklyPlan(currentWeekMonday, {
+          source: 'real_4w',
+          growthBufferPct: 0,
+        });
         setCalcResult(result);
       }
     } catch (err: any) {
@@ -182,16 +192,44 @@ export default function PlanificadorSemanalScreen() {
     }, [loadPlanData])
   );
 
-  // Recalcular proyección en vivo con stock actual
+  // Recalcular proyección en vivo con stock actual y fuente/margen seleccionados
   const handleRecalculateLive = async () => {
     setLoading(true);
     try {
-      const fresh = await productionPlanningService.calculateWeeklyPlan(currentWeekMonday);
+      const fresh = await productionPlanningService.calculateWeeklyPlan(currentWeekMonday, {
+        source: demandSource,
+        growthBufferPct,
+      });
       setCalcResult(fresh);
       setIsDirty(true);
-      showSuccess('Proyección recalculada con stock e inventario actual.');
+      showSuccess('Proyección recalculada con stock e historial actual.');
     } catch (err: any) {
       showError(err?.message || 'Error al recalcular');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Cambiar fuente (4s / 8s / estimada) o margen de crecimiento
+  const handleChangeProjectionParams = async (
+    nextSource: PlanDemandSource,
+    nextBufferPct: number,
+  ) => {
+    if (nextSource === demandSource && nextBufferPct === growthBufferPct) return;
+    setDemandSource(nextSource);
+    setGrowthBufferPct(nextBufferPct);
+    setLoading(true);
+    try {
+      const fresh = await productionPlanningService.calculateWeeklyPlan(currentWeekMonday, {
+        source: nextSource,
+        growthBufferPct: nextBufferPct,
+      });
+      setCalcResult(fresh);
+      if (savedPlan) {
+        setIsDirty(true);
+      }
+    } catch (err: any) {
+      showError(err?.message || 'Error al cambiar fuente de cálculo');
     } finally {
       setLoading(false);
     }
@@ -217,6 +255,11 @@ export default function PlanificadorSemanalScreen() {
         updatedRecipes,
         currentWeekMonday,
         calcResult.totalDemandedPortions,
+        {
+          demandSource: calcResult.demandSource ?? demandSource,
+          growthBufferPct: calcResult.growthBufferPct ?? growthBufferPct,
+          totalWeeklyAvgUnits: calcResult.totalWeeklyAvgUnits,
+        },
       );
       setCalcResult(recalculated);
       setIsDirty(true);
@@ -253,6 +296,11 @@ export default function PlanificadorSemanalScreen() {
         updatedRecipes,
         currentWeekMonday,
         calcResult.totalDemandedPortions,
+        {
+          demandSource: calcResult.demandSource ?? demandSource,
+          growthBufferPct: calcResult.growthBufferPct ?? growthBufferPct,
+          totalWeeklyAvgUnits: calcResult.totalWeeklyAvgUnits,
+        },
       );
       setCalcResult(recalculated);
       setIsDirty(true);
@@ -289,6 +337,11 @@ export default function PlanificadorSemanalScreen() {
         updatedRecipes,
         currentWeekMonday,
         calcResult.totalDemandedPortions,
+        {
+          demandSource: calcResult.demandSource ?? demandSource,
+          growthBufferPct: calcResult.growthBufferPct ?? growthBufferPct,
+          totalWeeklyAvgUnits: calcResult.totalWeeklyAvgUnits,
+        },
       );
       setCalcResult(recalculated);
       setIsDirty(true);
@@ -323,6 +376,11 @@ export default function PlanificadorSemanalScreen() {
         updatedRecipes,
         currentWeekMonday,
         calcResult.totalDemandedPortions,
+        {
+          demandSource: calcResult.demandSource ?? demandSource,
+          growthBufferPct: calcResult.growthBufferPct ?? growthBufferPct,
+          totalWeeklyAvgUnits: calcResult.totalWeeklyAvgUnits,
+        },
       );
       setCalcResult(recalculated);
       setIsDirty(true);
@@ -780,14 +838,100 @@ export default function PlanificadorSemanalScreen() {
         </View>
       )}
 
+      {/* FUENTE DE CÁLCULO Y MARGEN PARA SEMANAS EXCEPCIONALES */}
+      <View
+        style={{
+          backgroundColor: '#191919',
+          borderRadius: 10,
+          padding: 10,
+          marginBottom: 12,
+          borderWidth: 1,
+          borderColor: '#2E2E2E',
+        }}
+      >
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <Text variant="labelSmall" style={{ color: '#BBB', fontWeight: '600' }}>
+            📊 Base de Cálculo
+          </Text>
+          <Text variant="labelSmall" style={{ color: '#80CBC4', fontSize: 10 }}>
+            {demandSource === 'real_4w'
+              ? 'Envíos reales últimas 4 sem'
+              : demandSource === 'real_8w'
+              ? 'Envíos reales últimas 8 sem'
+              : 'Porciones estimadas por local'}
+          </Text>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+          {(
+            [
+              { key: 'real_4w', label: 'Consumo 4 sem' },
+              { key: 'real_8w', label: 'Consumo 8 sem' },
+              { key: 'estimated', label: 'Demanda Estimada' },
+            ] as { key: PlanDemandSource; label: string }[]
+          ).map((opt) => {
+            const active = demandSource === opt.key;
+            return (
+              <TouchableOpacity
+                key={opt.key}
+                onPress={() => handleChangeProjectionParams(opt.key, growthBufferPct)}
+                disabled={loading}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: active ? '#E63946' : '#252525',
+                  borderWidth: 1,
+                  borderColor: active ? '#E63946' : '#383838',
+                }}
+              >
+                <Text style={{ color: active ? '#FFF' : '#AAA', fontSize: 11, fontWeight: active ? 'bold' : 'normal' }}>
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <Text variant="labelSmall" style={{ color: '#888', fontSize: 10, marginRight: 2 }}>
+            Ajuste / Colchón:
+          </Text>
+          {[0, 10, 20, 30].map((pct) => {
+            const active = growthBufferPct === pct;
+            return (
+              <TouchableOpacity
+                key={pct}
+                onPress={() => handleChangeProjectionParams(demandSource, pct)}
+                disabled={loading}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 5,
+                  backgroundColor: active ? '#1E3A2A' : '#222',
+                  borderWidth: 1,
+                  borderColor: active ? '#4CAF50' : '#333',
+                }}
+              >
+                <Text style={{ color: active ? '#4CAF50' : '#999', fontSize: 11, fontWeight: active ? 'bold' : 'normal' }}>
+                  +{pct}%
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+
       {/* KPIS DE RESUMEN SEMANAL */}
       {calcResult && (
         <View style={styles.kpiRow}>
           <Card style={[styles.kpiCard, { backgroundColor: '#1E1E1E' }]}>
             <Card.Content style={styles.kpiContent}>
-              <Text variant="labelSmall" style={{ color: '#999' }}>Demanda Total</Text>
+              <Text variant="labelSmall" style={{ color: '#999' }}>
+                {calcResult.demandSource === 'estimated' ? 'Demanda Total' : 'Envíos Prom./Sem'}
+              </Text>
               <Text variant="titleMedium" style={{ color: '#E63946', fontWeight: 'bold' }}>
-                {calcResult.totalDemandedPortions} porc.
+                {calcResult.demandSource === 'estimated'
+                  ? `${calcResult.totalDemandedPortions} porc.`
+                  : `${calcResult.totalWeeklyAvgUnits ?? 0} uds`}
               </Text>
             </Card.Content>
           </Card>
@@ -914,8 +1058,13 @@ export default function PlanificadorSemanalScreen() {
                             )}
                           </View>
                           <Text variant="bodySmall" style={{ color: '#999', marginTop: 2 }}>
-                            Fabricará: <Text style={{ color: '#4CAF50', fontWeight: 'bold' }}>{producedGrams.toLocaleString()} g</Text> ({pr.calculatedBags} bolsas) · Demanda Puntos: <Text style={{ color: '#E63946', fontWeight: 'bold' }}>{demandedGrams.toLocaleString()} g</Text>
+                            Fabricará: <Text style={{ color: '#4CAF50', fontWeight: 'bold' }}>{producedGrams.toLocaleString()} g</Text> ({pr.calculatedBags} bolsas) · {calcResult.demandSource === 'estimated' ? 'Demanda Puntos' : 'Consumo Sem.'}: <Text style={{ color: '#E63946', fontWeight: 'bold' }}>{demandedGrams.toLocaleString()} g</Text>
                           </Text>
+                          {(pr.avgWeeklyBags4w !== undefined || pr.avgWeeklyBags8w !== undefined) && (
+                            <Text variant="bodySmall" style={{ color: '#80CBC4', fontSize: 11, marginTop: 2 }}>
+                              📦 Envíos reales: 4s ~{pr.avgWeeklyBags4w ?? 0} uds/sem · 8s ~{pr.avgWeeklyBags8w ?? 0} uds/sem · pico {pr.peakWeeklyBags ?? 0} uds
+                            </Text>
+                          )}
                           <View style={{ flexDirection: 'row', gap: 6, marginTop: 4 }}>
                             <View style={{ backgroundColor: '#2A2A2A', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
                               <Text variant="labelSmall" style={{ color: '#4CAF50', fontSize: 10 }}>
@@ -971,6 +1120,12 @@ export default function PlanificadorSemanalScreen() {
                           </Text>
                         </View>
                       </View>
+
+                      {pr.currentStockGrams < 0 && (
+                        <Text variant="bodySmall" style={{ color: '#FFB74D', fontSize: 11, marginTop: 6 }}>
+                          ⚠️ Stock negativo en sistema ({pr.currentStockGrams.toLocaleString()} g) tomado como 0 g para no inflar lotes.
+                        </Text>
+                      )}
 
                       {/* SELECTOR DE DÍAS INTERACTIVO */}
                       <View style={{ marginTop: 10, backgroundColor: '#171717', borderRadius: 8, padding: 8, borderWidth: 1, borderColor: '#2A2A2A' }}>
