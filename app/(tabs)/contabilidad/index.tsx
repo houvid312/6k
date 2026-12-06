@@ -264,7 +264,9 @@ export default function ContabilidadScreen() {
   const [ingresos, setIngresos] = useState(0);
   const [egresos, setEgresos] = useState(0);
   const [generalIngresos, setGeneralIngresos] = useState(0);
-  const [generalEgresos, setGeneralEgresos] = useState(0)
+  const [generalEgresos, setGeneralEgresos] = useState(0);
+  const [approvedClosingsSalesSum, setApprovedClosingsSalesSum] = useState(0);
+  const [approvedClosingsExpensesNetSum, setApprovedClosingsExpensesNetSum] = useState(0);
   const [localStoresIncome, setLocalStoresIncome] = useState(0);
   const [salesIncome, setSalesIncome] = useState(0);
   const [fixedExpenses, setFixedExpenses] = useState(0);
@@ -954,6 +956,8 @@ export default function ContabilidadScreen() {
         const calculatedAudits: CashAuditRow[] = [];
         let sumIngresosGral = 0;
         let sumEgresosGral = 0;
+        let sumApprovedClosingSales = 0;
+        let sumApprovedClosingExpensesNet = 0;
         let cumInflow = 0;
         let cumOutflow = 0;
         let cumBank = 0;
@@ -1005,6 +1009,8 @@ export default function ContabilidadScreen() {
           if (date >= startDate) {
             sumIngresosGral += grossInflowToday;
             sumEgresosGral += grossOutflowToday;
+            sumApprovedClosingSales += isApproved ? closing.expectedTotal : 0;
+            sumApprovedClosingExpensesNet += fixedClosingExpenses;
           }
 
           // Debe Haber uses the invariant founding base (storeInitialBase); daily base changes shift funds between Base Local and Treasury Cash.
@@ -1077,6 +1083,8 @@ export default function ContabilidadScreen() {
 
         setGeneralIngresos(sumIngresosGral);
         setGeneralEgresos(sumEgresosGral);
+        setApprovedClosingsSalesSum(sumApprovedClosingSales);
+        setApprovedClosingsExpensesNetSum(sumApprovedClosingExpensesNet);
         if (dates.length === 0) {
           setLatestTheoreticalCash(0);
           setLatestTheoreticalBank(0);
@@ -1093,6 +1101,8 @@ export default function ContabilidadScreen() {
         setDbCuentasPorPagar(0);
         setGeneralIngresos(periodIncome);
         setGeneralEgresos(periodExpenses);
+        setApprovedClosingsSalesSum(0);
+        setApprovedClosingsExpensesNetSum(0);
         const localIncomesOnly = allIncomes.filter(i => i.storeId !== cpStoreId && i.category !== 'Traslado' && i.category !== 'Abono Cartera').reduce((sum, inc) => sum + inc.amount, 0);
         setLocalStoresIncome(totalRevenue + localIncomesOnly);
 
@@ -2860,6 +2870,12 @@ export default function ContabilidadScreen() {
                 const baseVigente = foundingInitialBase;
                 const debeHaberCajaGeneral = netCashFlow + baseVigente;
                 const totalPatrimonioCajaMasStock = debeHaberCajaGeneral + inventoryAssetValue;
+                const cpStoreIdForBridge = stores.find((s) => s.isProductionCenter)?.id;
+
+                const isSupplyExpenseCat = (category: string) => {
+                  const c = (category || '').trim().toLowerCase();
+                  return c === 'insumos' || c === 'insumo' || c === 'compra insumo' || c === 'proveedores';
+                };
 
                 const cpTransferPaymentsInPeriod = isProductionCenter || appliedStoreId === 'consolidado'
                   ? 0
@@ -2867,20 +2883,42 @@ export default function ContabilidadScreen() {
                       .filter((e) => e.category === 'Traslado')
                       .reduce((sum, e) => sum + e.amount, 0);
 
-                // En el Centro de Producción, la materia prima comprada en caja suma el módulo de Compras (purchaseExpenses)
-                // más los gastos registrados bajo categoría 'Insumos' en el CP
+                // En el Centro de Producción (y en Consolidado), la materia prima comprada en caja suma
+                // las compras del CP más los gastos registrados bajo categoría 'Insumos'/'Proveedores' en el CP
+                const cpPurchasesInPeriod = isProductionCenter
+                  ? purchaseExpenses
+                  : appliedStoreId === 'consolidado'
+                    ? reportPurchases
+                        .filter((p) => p.storeId === cpStoreIdForBridge)
+                        .reduce((sum, p) => sum + p.priceCOP, 0)
+                    : 0;
+
                 const cpInsumosExpensesInPeriod = isProductionCenter
                   ? reportExpenses
+                      .filter((e) => isSupplyExpenseCat(e.category))
+                      .reduce((sum, e) => sum + e.amount, 0)
+                  : appliedStoreId === 'consolidado'
+                    ? reportExpenses
+                        .filter((e) => e.storeId === cpStoreIdForBridge && isSupplyExpenseCat(e.category))
+                        .reduce((sum, e) => sum + e.amount, 0)
+                    : 0;
+                const cpTotalRawMaterialPaid = cpPurchasesInPeriod + cpInsumosExpensesInPeriod;
+
+                // En Consolidado Global, el P&L comercial excluye los gastos operativos del CP, pero Caja General sí los descuenta
+                const cpOperatingExpensesInConsolidated = appliedStoreId === 'consolidado'
+                  ? reportExpenses
                       .filter((e) => {
+                        if (e.storeId !== cpStoreIdForBridge) return false;
                         const c = (e.category || '').trim().toLowerCase();
-                        return c === 'insumos' || c === 'insumo' || c === 'compra insumo' || c === 'proveedores';
+                        if (c === 'adelanto' || c === 'traslado' || c === 'dividendos') return false;
+                        if (isSupplyExpenseCat(e.category)) return false;
+                        return true;
                       })
                       .reduce((sum, e) => sum + e.amount, 0)
                   : 0;
-                const cpTotalRawMaterialPaid = purchaseExpenses + cpInsumosExpensesInPeriod;
 
                 // Diferencia entre lo cobrado en recetas/traslados (P&L) y lo desembolsado por inventario en Caja
-                const inventoryTimingDiff = isProductionCenter
+                const inventoryTimingDiff = isProductionCenter || appliedStoreId === 'consolidado'
                   ? (soldInventoryCost - cpTotalRawMaterialPaid)
                   : (soldInventoryCost - cpTransferPaymentsInPeriod);
 
@@ -2891,6 +2929,20 @@ export default function ContabilidadScreen() {
                 // Ingresos de capital en la sede (excluyendo los reembolsos que ya entraron al P&L)
                 const capitalInflowForBridge = otherIncomesSum - operatingReimbursementsSum;
 
+                // Partidas explícitas de cruce Caja General vs. P&L en sedes locales (sin ocultar desfases en un residual genérico)
+                const isLocalStoreView = !isProductionCenter && appliedStoreId !== 'consolidado';
+                const pendingClosingSalesDiff = isLocalStoreView
+                  ? (approvedClosingsSalesSum - salesIncome)
+                  : 0;
+                const compraTurnoInPeriod = isLocalStoreView
+                  ? reportExpenses
+                      .filter((e) => e.category === 'Compra Turno')
+                      .reduce((sum, e) => sum + e.amount, 0)
+                  : 0;
+                const shiftExpensesSupportDiff = isLocalStoreView
+                  ? (compraTurnoInPeriod - approvedClosingsExpensesNetSum)
+                  : 0;
+
                 // Las mermas aprobadas (writeoffInventoryCost) restan en P&L como gasto no monetario,
                 // pero su impacto físico ya está reflejado dentro de inventoryAssetValue (Stock Físico).
                 // Por ello se suman de vuelta al cruzar P&L contra Caja + Stock para no restarlas dos veces.
@@ -2899,7 +2951,10 @@ export default function ContabilidadScreen() {
                   writeoffInventoryCost +
                   inventoryTimingDiff +
                   capitalInflowForBridge -
-                  dividendosTotal
+                  dividendosTotal -
+                  cpOperatingExpensesInConsolidated +
+                  pendingClosingSalesDiff +
+                  shiftExpensesSupportDiff
                 );
 
                 const carteraActiva = latestTheoreticalCartera || dbCartera;
@@ -2954,6 +3009,17 @@ export default function ContabilidadScreen() {
                       </View>
                     )}
 
+                    {appliedStoreId === 'consolidado' && cpOperatingExpensesInConsolidated > 0 && (
+                      <View style={[styles.txRow, { paddingLeft: 8 }]}>
+                        <Text variant="bodySmall" style={{ color: '#ccc', flex: 1, paddingRight: 8 }}>
+                          (-) Gastos operativos e inversiones del Centro de Producción (excluidos del P&L comercial):
+                        </Text>
+                        <Text variant="bodySmall" style={{ fontWeight: '600', color: '#EF5350' }}>
+                          -{formatCOP(cpOperatingExpensesInConsolidated)}
+                        </Text>
+                      </View>
+                    )}
+
                     {!isProductionCenter && appliedStoreId !== 'consolidado' && (
                       <View style={{ backgroundColor: '#1A1E24', borderRadius: 8, padding: 10, marginTop: 6, marginBottom: 4, marginLeft: 8, borderLeftWidth: 3, borderLeftColor: '#FFB74D' }}>
                         <View style={styles.txRow}>
@@ -2966,6 +3032,22 @@ export default function ContabilidadScreen() {
                         </View>
                         <Text variant="bodySmall" style={{ color: '#90A4AE', fontSize: 11, marginTop: 2 }}>
                           Detalle: Se pagaron {formatCOP(cpTransferPaymentsInPeriod)} al CP y se consumieron {formatCOP(soldInventoryCost)} en recetas (quedaron {formatCOP(Math.max(0, -inventoryTimingDiff))} pagados para stock). Como hoy hay {formatCOP(inventoryAssetValue)} en stock físico, la diferencia acumulada por conteos/mermas es {formatCOP(stockVsPaidDiff)}.
+                        </Text>
+                      </View>
+                    )}
+
+                    {appliedStoreId === 'consolidado' && (
+                      <View style={{ backgroundColor: '#1A1E24', borderRadius: 8, padding: 10, marginTop: 6, marginBottom: 4, marginLeft: 8, borderLeftWidth: 3, borderLeftColor: '#FFB74D' }}>
+                        <View style={styles.txRow}>
+                          <Text variant="bodySmall" style={{ color: '#FFE0B2', fontWeight: '600', flex: 1, paddingRight: 8 }}>
+                            4. (+/-) Variación de Stock Consolidado y Compras de Materia Prima CP vs. Costo de Ventas:
+                          </Text>
+                          <Text variant="bodySmall" style={{ fontWeight: '700', color: stockVsPaidDiff >= 0 ? '#66BB6A' : '#FFB74D' }}>
+                            {stockVsPaidDiff >= 0 ? '+' : ''}{formatCOP(stockVsPaidDiff)}
+                          </Text>
+                        </View>
+                        <Text variant="bodySmall" style={{ color: '#90A4AE', fontSize: 11, marginTop: 2 }}>
+                          Detalle: El CP desembolsó {formatCOP(cpTotalRawMaterialPaid)} en materia prima ({formatCOP(cpPurchasesInPeriod)} en Compras + {formatCOP(cpInsumosExpensesInPeriod)} en Insumos/Proveedores), se descargaron {formatCOP(soldInventoryCost)} en el costo consolidado de ventas y hoy existen {formatCOP(inventoryAssetValue)} en stock físico total.
                         </Text>
                       </View>
                     )}
@@ -2986,12 +3068,34 @@ export default function ContabilidadScreen() {
                       </View>
                     )}
 
+                    {Math.abs(pendingClosingSalesDiff) > 100 && (
+                      <View style={[styles.txRow, { paddingLeft: 8, marginTop: 4 }]}>
+                        <Text variant="bodySmall" style={{ color: '#ccc', flex: 1, paddingRight: 8 }}>
+                          (+/-) Ventas en P&L con cierre de caja pendiente de aprobar / turno abierto:
+                        </Text>
+                        <Text variant="bodySmall" style={{ fontWeight: '600', color: pendingClosingSalesDiff >= 0 ? '#66BB6A' : '#FFB74D' }}>
+                          {pendingClosingSalesDiff >= 0 ? '+' : ''}{formatCOP(pendingClosingSalesDiff)}
+                        </Text>
+                      </View>
+                    )}
+
+                    {Math.abs(shiftExpensesSupportDiff) > 100 && (
+                      <View style={[styles.txRow, { paddingLeft: 8, marginTop: 4 }]}>
+                        <Text variant="bodySmall" style={{ color: '#ccc', flex: 1, paddingRight: 8 }}>
+                          (+/-) Diferencia entre soportes Compra Turno y gastos reportados en cierres:
+                        </Text>
+                        <Text variant="bodySmall" style={{ fontWeight: '600', color: shiftExpensesSupportDiff >= 0 ? '#66BB6A' : '#FFB74D' }}>
+                          {shiftExpensesSupportDiff >= 0 ? '+' : ''}{formatCOP(shiftExpensesSupportDiff)}
+                        </Text>
+                      </View>
+                    )}
+
                     {Math.abs(otherReconcilingDiff) > 100 && (
-                      <View style={[styles.txRow, { paddingLeft: 8 }]}>
+                      <View style={[styles.txRow, { paddingLeft: 8, marginTop: 4 }]}>
                         <Text variant="bodySmall" style={{ color: '#ccc', flex: 1, paddingRight: 8 }}>
                           {isProductionCenter
-                            ? '5. (+/-) Diferencia por fecha de corte entre orden de despacho y recepción de traslados en tiendas:'
-                            : '5. (+/-) Diferencia menor entre gastos reportados en cierres de turno y soporte de gastos:'}
+                            ? '(+/-) Diferencia por fecha de corte entre orden de despacho y recepción de traslados en tiendas:'
+                            : '(+/-) Diferencia residual por fecha de corte (revisar registros):'}
                         </Text>
                         <Text variant="bodySmall" style={{ fontWeight: '600', color: otherReconcilingDiff >= 0 ? '#66BB6A' : '#FFB74D' }}>
                           {otherReconcilingDiff >= 0 ? '+' : ''}{formatCOP(otherReconcilingDiff)}
