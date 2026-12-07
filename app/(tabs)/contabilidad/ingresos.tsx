@@ -34,7 +34,11 @@ export default function IngresosScreen() {
   const loadIncomes = useCallback(async () => {
     try {
       const all = await incomeRepo.getAll(selectedStoreId);
-      setIncomes(all.reverse());
+      // Excluir permutas internas Efectivo <-> Banco (se gestionan desde la pantalla Bancos)
+      const nonTreasury = all.filter(
+        (inc) => inc.category !== 'Consignación a Banco' && inc.category !== 'Retiro de Banco'
+      );
+      setIncomes(nonTreasury.reverse());
     } catch {
       setIncomes([]);
     }

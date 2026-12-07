@@ -42,6 +42,18 @@ interface WriteoffValuationRow {
   totalValueCop: number;
 }
 
+const TREASURY_BANK_DEPOSIT_CAT = 'Consignación a Banco';
+const TREASURY_BANK_WITHDRAWAL_CAT = 'Retiro de Banco';
+
+function isAssetSwapIncomeCategory(category?: string): boolean {
+  return (
+    category === 'Abono Cartera' ||
+    category === 'Traslado' ||
+    category === TREASURY_BANK_DEPOSIT_CAT ||
+    category === TREASURY_BANK_WITHDRAWAL_CAT
+  );
+}
+
 function getStoreInitialBase(store?: Pick<Store, 'isProductionCenter' | 'initialCashBase'>): number {
   if (!store || store.isProductionCenter) return 0;
   return store.initialCashBase ?? 0;
@@ -753,8 +765,8 @@ export default function ContabilidadScreen() {
       );
 
       const periodIncome = isProductionCenter
-        ? (totalOutgoingTransfers + allIncomes.filter(i => i.category !== 'Traslado' && i.category !== 'Abono Cartera').reduce((sum, inc) => sum + inc.amount, 0))
-        : (totalRevenue + allIncomes.filter(i => i.category !== 'Traslado' && i.category !== 'Abono Cartera').reduce((sum, inc) => sum + inc.amount, 0));
+        ? (totalOutgoingTransfers + allIncomes.filter(i => !isAssetSwapIncomeCategory(i.category)).reduce((sum, inc) => sum + inc.amount, 0))
+        : (totalRevenue + allIncomes.filter(i => !isAssetSwapIncomeCategory(i.category)).reduce((sum, inc) => sum + inc.amount, 0));
 
       const periodExpenses = appliedStoreId === 'consolidado'
         ? allExpenses.filter(e => e.category !== 'Traslado').reduce((sum, e) => sum + e.amount, 0) + totalPurchases
@@ -873,7 +885,19 @@ export default function ContabilidadScreen() {
 
         for (const inc of ledgerIncomes) {
           const incDate = getColombiaDateKey(inc.date);
-          const isAssetSwap = inc.category === 'Abono Cartera' || inc.category === 'Traslado';
+          const isAssetSwap = isAssetSwapIncomeCategory(inc.category);
+
+          if (inc.category === TREASURY_BANK_WITHDRAWAL_CAT) {
+            // Permuta Banco -> Efectivo: reduce saldo bancario (Efectivo Tesorería sube automáticamente) sin alterar Debe Haber
+            bankIncomesByDate.set(incDate, (bankIncomesByDate.get(incDate) ?? 0) - inc.amount);
+            continue;
+          }
+
+          if (inc.category === TREASURY_BANK_DEPOSIT_CAT) {
+            // Permuta Efectivo -> Banco: sube saldo bancario (Efectivo Tesorería baja automáticamente) sin alterar Debe Haber
+            bankIncomesByDate.set(incDate, (bankIncomesByDate.get(incDate) ?? 0) + inc.amount);
+            continue;
+          }
 
           if (inc.paymentMethod === PaymentMethod.EFECTIVO) {
             cashIncomesByDate.set(incDate, (cashIncomesByDate.get(incDate) ?? 0) + inc.amount);
@@ -1103,7 +1127,7 @@ export default function ContabilidadScreen() {
         setGeneralEgresos(periodExpenses);
         setApprovedClosingsSalesSum(0);
         setApprovedClosingsExpensesNetSum(0);
-        const localIncomesOnly = allIncomes.filter(i => i.storeId !== cpStoreId && i.category !== 'Traslado' && i.category !== 'Abono Cartera').reduce((sum, inc) => sum + inc.amount, 0);
+        const localIncomesOnly = allIncomes.filter(i => i.storeId !== cpStoreId && !isAssetSwapIncomeCategory(i.category)).reduce((sum, inc) => sum + inc.amount, 0);
         setLocalStoresIncome(totalRevenue + localIncomesOnly);
 
         const [auditsRes, consolidadoOpeningsRes] = await Promise.all([
@@ -1208,7 +1232,7 @@ export default function ContabilidadScreen() {
       const cashSales = pnlMetrics?.cashSales ?? sales.reduce((sum, s) => sum + (s.cashAmount || (s.paymentMethod === PaymentMethod.EFECTIVO ? s.totalAmount : 0)), 0);
       const bankSales = pnlMetrics?.bankSales ?? sales.reduce((sum, s) => sum + (s.bankAmount || (s.paymentMethod !== PaymentMethod.EFECTIVO ? s.totalAmount : 0)), 0);
       const nonSwapIncomes = allIncomes.filter(
-        (inc) => inc.category !== 'Traslado' && inc.category !== 'Abono Cartera'
+        (inc) => !isAssetSwapIncomeCategory(inc.category)
       );
       const isCapitalOrNonPnlIncome = (inc: Income) => {
         const cat = (inc.category || '').trim().toLowerCase();
@@ -1704,7 +1728,7 @@ export default function ContabilidadScreen() {
       const salesInflow = approvedClosings.reduce((sum, c) => sum + c.expectedTotal, 0);
       
       const revenueIncomes = ledgerIncomes
-        .filter(inc => inc.category !== 'Abono Cartera' && inc.category !== 'Traslado')
+        .filter(inc => !isAssetSwapIncomeCategory(inc.category))
         .reduce((sum, inc) => sum + inc.amount, 0);
 
       let cpCreditsCreated = 0;

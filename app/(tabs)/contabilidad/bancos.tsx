@@ -1,18 +1,23 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { Card, Text, Divider, useTheme } from 'react-native-paper';
+import React, { useState, useCallback } from 'react';
+import { View, StyleSheet, ScrollView, Alert, Platform } from 'react-native';
+import { Card, Text, Divider, Button, Portal, Modal, TextInput, IconButton, Snackbar, Chip, useTheme } from 'react-native-paper';
 import { ScreenContainer } from '../../../src/components/common/ScreenContainer';
 import { StoreSelector } from '../../../src/components/common/StoreSelector';
 import { KpiCard } from '../../../src/components/common/KpiCard';
 import { EmptyState } from '../../../src/components/common/EmptyState';
 import { LoadingIndicator } from '../../../src/components/common/LoadingIndicator';
+import { CurrencyInput } from '../../../src/components/common/CurrencyInput';
 import { useDI } from '../../../src/di/providers';
 import { useAppStore } from '../../../src/stores/useAppStore';
+import { useSnackbar } from '../../../src/hooks';
 import { useFocusEffect } from 'expo-router';
 import { PaymentMethod, ClosingStatus } from '../../../src/domain/enums';
 import { formatCOP } from '../../../src/utils/currency';
 import { todayColombia, getColombiaDateString } from '../../../src/utils/dates';
 import { supabase } from '../../../src/lib/supabase';
+
+const TREASURY_BANK_DEPOSIT_CAT = 'Consignación a Banco';
+const TREASURY_BANK_WITHDRAWAL_CAT = 'Retiro de Banco';
 
 interface BankMovement {
   id: string;
@@ -20,6 +25,7 @@ interface BankMovement {
   type: string;
   concept: string;
   amount: number;
+  treasuryIncomeId?: string;
 }
 
 function getDatesInRange(startStr: string, endStr: string) {
@@ -40,10 +46,19 @@ export default function BancosScreen() {
   const theme = useTheme();
   const { cashClosingService, expenseRepo, purchaseRepo, creditRepo, incomeRepo } = useDI();
   const { selectedStoreId, stores } = useAppStore();
+  const { snackbar, showSuccess, showError, hideSnackbar } = useSnackbar();
 
   const [loading, setLoading] = useState(true);
   const [totalBank, setTotalBank] = useState(0);
   const [movements, setMovements] = useState<BankMovement[]>([]);
+
+  // Modal de permuta de tesorería (Efectivo <-> Banco)
+  const [treasuryModalVisible, setTreasuryModalVisible] = useState(false);
+  const [treasuryType, setTreasuryType] = useState<'deposit' | 'withdrawal'>('deposit');
+  const [treasuryAmount, setTreasuryAmount] = useState(0);
+  const [treasuryDate, setTreasuryDate] = useState(todayColombia());
+  const [treasuryNote, setTreasuryNote] = useState('');
+  const [treasurySaving, setTreasurySaving] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!selectedStoreId) return;
@@ -69,10 +84,28 @@ export default function BancosScreen() {
 
       const allMovements: BankMovement[] = [];
 
-      // 1. General Incomes (Capitalización, Inversión, etc.) via Bank
+      // 1. General Incomes (Capitalización, Inversión, etc.) y Permutas de Tesorería (Efectivo <-> Banco)
       for (const inc of incomes) {
-        if (inc.paymentMethod !== PaymentMethod.EFECTIVO) {
-          const incDate = inc.date ? getColombiaDateString(inc.date) : today;
+        const incDate = inc.date ? getColombiaDateString(inc.date) : today;
+        if (inc.category === TREASURY_BANK_DEPOSIT_CAT) {
+          allMovements.push({
+            id: `inc-${inc.id}`,
+            date: incDate,
+            type: 'Consignación (Efectivo → Banco)',
+            concept: inc.description || 'Consignación de efectivo a cuenta bancaria',
+            amount: inc.amount,
+            treasuryIncomeId: inc.id,
+          });
+        } else if (inc.category === TREASURY_BANK_WITHDRAWAL_CAT) {
+          allMovements.push({
+            id: `inc-${inc.id}`,
+            date: incDate,
+            type: 'Retiro (Banco → Efectivo)',
+            concept: inc.description || 'Retiro de cuenta bancaria a efectivo',
+            amount: -inc.amount,
+            treasuryIncomeId: inc.id,
+          });
+        } else if (inc.paymentMethod !== PaymentMethod.EFECTIVO) {
           allMovements.push({
             id: `inc-${inc.id}`,
             date: incDate,
@@ -201,6 +234,77 @@ export default function BancosScreen() {
     }, [loadData])
   );
 
+  const openTreasuryModal = useCallback((type: 'deposit' | 'withdrawal') => {
+    setTreasuryType(type);
+    setTreasuryAmount(0);
+    setTreasuryDate(todayColombia());
+    setTreasuryNote('');
+    setTreasuryModalVisible(true);
+  }, []);
+
+  const handleSaveTreasuryMove = useCallback(async () => {
+    if (!selectedStoreId) {
+      showError('Selecciona una sede');
+      return;
+    }
+    if (treasuryAmount <= 0) {
+      showError('Ingresa un monto mayor a $0');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(treasuryDate.trim())) {
+      showError('Usa una fecha válida (YYYY-MM-DD)');
+      return;
+    }
+
+    const isDeposit = treasuryType === 'deposit';
+    const category = isDeposit ? TREASURY_BANK_DEPOSIT_CAT : TREASURY_BANK_WITHDRAWAL_CAT;
+    const defaultDesc = isDeposit
+      ? 'Consignación de efectivo a cuenta bancaria'
+      : 'Retiro de cuenta bancaria a efectivo';
+
+    setTreasurySaving(true);
+    try {
+      await incomeRepo.create({
+        date: treasuryDate.trim(),
+        storeId: selectedStoreId,
+        category,
+        description: treasuryNote.trim() || defaultDesc,
+        amount: treasuryAmount,
+        paymentMethod: PaymentMethod.TRANSFERENCIA,
+      });
+      setTreasuryModalVisible(false);
+      showSuccess(`${category}: ${formatCOP(treasuryAmount)} registrado`);
+      loadData();
+    } catch (err: any) {
+      showError(err?.message || 'No se pudo registrar el movimiento de tesorería');
+    } finally {
+      setTreasurySaving(false);
+    }
+  }, [selectedStoreId, treasuryAmount, treasuryDate, treasuryType, treasuryNote, incomeRepo, loadData, showSuccess, showError]);
+
+  const handleDeleteTreasuryMove = useCallback((movement: BankMovement) => {
+    if (!movement.treasuryIncomeId) return;
+    const confirmMsg = `¿Seguro que deseas eliminar "${movement.type}" por ${formatCOP(Math.abs(movement.amount))}?`;
+    const doDelete = async () => {
+      try {
+        await incomeRepo.delete(movement.treasuryIncomeId!);
+        showSuccess('Movimiento de tesorería eliminado');
+        loadData();
+      } catch (err: any) {
+        showError(err?.message || 'No se pudo eliminar el movimiento');
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      if (window.confirm(confirmMsg)) doDelete();
+    } else {
+      Alert.alert('Eliminar movimiento', confirmMsg, [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Eliminar', style: 'destructive', onPress: doDelete },
+      ]);
+    }
+  }, [incomeRepo, loadData, showSuccess, showError]);
+
   if (loading) {
     return <LoadingIndicator message="Conciliando banco..." />;
   }
@@ -211,13 +315,37 @@ export default function BancosScreen() {
         <StoreSelector />
       </View>
 
-      <View style={{ flexDirection: 'row', marginBottom: 8 }}>
+      <View style={{ flexDirection: 'row', marginBottom: 10 }}>
         <KpiCard
           icon="bank"
           label="Total en Banco"
           value={formatCOP(totalBank)}
           color="#1976D2"
         />
+      </View>
+
+      <View style={styles.actionRow}>
+        <Button
+          mode="contained"
+          icon="bank-transfer-in"
+          buttonColor="#2E7D32"
+          textColor="#FFFFFF"
+          style={styles.actionBtn}
+          labelStyle={{ fontSize: 12 }}
+          onPress={() => openTreasuryModal('deposit')}
+        >
+          Consignar a Banco
+        </Button>
+        <Button
+          mode="outlined"
+          icon="bank-transfer-out"
+          textColor="#FFB74D"
+          style={[styles.actionBtn, { borderColor: '#FFB74D' }]}
+          labelStyle={{ fontSize: 12 }}
+          onPress={() => openTreasuryModal('withdrawal')}
+        >
+          Retirar a Efectivo
+        </Button>
       </View>
 
       <Divider style={styles.divider} />
@@ -248,15 +376,117 @@ export default function BancosScreen() {
                     {m.date}
                   </Text>
                 </View>
-                <Text variant="bodyMedium" style={{ fontWeight: '700', color: m.amount >= 0 ? '#4CAF50' : '#E63946' }}>
-                  {m.amount >= 0 ? '+' : ''}{formatCOP(m.amount)}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Text variant="bodyMedium" style={{ fontWeight: '700', color: m.amount >= 0 ? '#4CAF50' : '#E63946' }}>
+                    {m.amount >= 0 ? '+' : ''}{formatCOP(m.amount)}
+                  </Text>
+                  {m.treasuryIncomeId && (
+                    <IconButton
+                      icon="delete-outline"
+                      iconColor="#EF5350"
+                      size={18}
+                      style={{ margin: 0, marginLeft: 4 }}
+                      onPress={() => handleDeleteTreasuryMove(m)}
+                    />
+                  )}
+                </View>
               </Card.Content>
             </Card>
           ))
         )}
         <View style={{ height: 80 }} />
       </ScrollView>
+
+      <Portal>
+        <Modal
+          visible={treasuryModalVisible}
+          onDismiss={() => setTreasuryModalVisible(false)}
+          contentContainerStyle={styles.modalContainer}
+        >
+          <Text variant="titleMedium" style={{ fontWeight: '700', color: '#F5F0EB', marginBottom: 6 }}>
+            Movimiento de Tesorería (Efectivo ↔ Banco)
+          </Text>
+          <Text variant="bodySmall" style={{ color: '#AAA', marginBottom: 12 }}>
+            Permuta interna de activos: mueve dinero entre el efectivo de la sede y su cuenta bancaria sin alterar Ingresos, Egresos, Debe Haber ni P&amp;L.
+          </Text>
+
+          <View style={styles.chipRow}>
+            <Chip
+              selected={treasuryType === 'deposit'}
+              onPress={() => setTreasuryType('deposit')}
+              mode={treasuryType === 'deposit' ? 'flat' : 'outlined'}
+              style={treasuryType === 'deposit' ? { backgroundColor: '#1B5E20' } : undefined}
+              textStyle={{ color: '#F5F0EB', fontSize: 12 }}
+            >
+              Efectivo → Banco
+            </Chip>
+            <Chip
+              selected={treasuryType === 'withdrawal'}
+              onPress={() => setTreasuryType('withdrawal')}
+              mode={treasuryType === 'withdrawal' ? 'flat' : 'outlined'}
+              style={treasuryType === 'withdrawal' ? { backgroundColor: '#5D4037' } : undefined}
+              textStyle={{ color: '#F5F0EB', fontSize: 12 }}
+            >
+              Banco → Efectivo
+            </Chip>
+          </View>
+
+          <CurrencyInput
+            value={treasuryAmount}
+            onChangeValue={setTreasuryAmount}
+            label="Monto"
+            style={styles.modalInput}
+          />
+
+          <TextInput
+            label="Fecha (YYYY-MM-DD)"
+            value={treasuryDate}
+            onChangeText={setTreasuryDate}
+            mode="outlined"
+            dense
+            style={styles.modalInput}
+          />
+
+          <TextInput
+            label="Nota / Referencia (opcional)"
+            value={treasuryNote}
+            onChangeText={setTreasuryNote}
+            mode="outlined"
+            dense
+            placeholder={treasuryType === 'deposit' ? 'Ej: Consignación efectivo San Juan para pago' : 'Ej: Retiro cajero para caja'}
+            style={styles.modalInput}
+          />
+
+          <View style={styles.modalActions}>
+            <Button
+              mode="text"
+              onPress={() => setTreasuryModalVisible(false)}
+              disabled={treasurySaving}
+            >
+              Cancelar
+            </Button>
+            <Button
+              mode="contained"
+              buttonColor={treasuryType === 'deposit' ? '#2E7D32' : '#E63946'}
+              textColor="#FFFFFF"
+              onPress={handleSaveTreasuryMove}
+              loading={treasurySaving}
+              disabled={treasurySaving}
+            >
+              Guardar
+            </Button>
+          </View>
+        </Modal>
+
+        <Snackbar
+          visible={snackbar.visible}
+          onDismiss={hideSnackbar}
+          duration={3000}
+          style={{ backgroundColor: snackbar.error ? '#B00020' : '#2E7D32', marginBottom: 80 }}
+        >
+          {snackbar.message}
+        </Snackbar>
+      </Portal>
     </ScreenContainer>
   );
 }
@@ -280,5 +510,37 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  actionRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 4,
+  },
+  actionBtn: {
+    flex: 1,
+    borderRadius: 8,
+  },
+  modalContainer: {
+    backgroundColor: '#1E1E1E',
+    margin: 20,
+    padding: 18,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#333',
+  },
+  chipRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 12,
+    flexWrap: 'wrap',
+  },
+  modalInput: {
+    marginBottom: 10,
+  },
+  modalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+    marginTop: 8,
   },
 });
