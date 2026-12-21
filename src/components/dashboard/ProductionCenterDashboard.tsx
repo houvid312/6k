@@ -1,14 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, StyleSheet } from 'react-native';
-import { Card, Text, Divider, useTheme } from 'react-native-paper';
+import { Card, Text, Divider, Chip } from 'react-native-paper';
 import { KpiCard } from '../common/KpiCard';
 import { LoadingIndicator } from '../common/LoadingIndicator';
 import { EmptyState } from '../common/EmptyState';
 import { useDI } from '../../di/providers';
-import { Store, Supply, Product } from '../../domain/entities';
+import { CpOperationsDashboardData } from '../../domain/interfaces/repositories';
 import { formatCOP } from '../../utils/currency';
-import { formatDate } from '../../utils/dates';
-import { useMasterDataStore } from '../../stores/useMasterDataStore';
 
 interface Props {
   storeId: string;
@@ -17,65 +15,12 @@ interface Props {
   totalDays: number;
 }
 
-interface ShipmentSummary {
-  storeName: string;
-  transferCount: number;
-  totalQuantityKg: number;
-  totalValueCop: number;
-  percentage: number;
-}
-
-interface GlobalFlavorSummary {
-  flavorName: string;
-  totalUnits: number;
-  dailyAvgUnits: number;
-  totalPesos: number;
-  percentage: number;
-}
-
-interface ProductionSummary {
-  supplyName: string;
-  totalGrams: number;
-  dailyAvgKg: number;
-  totalKg: number;
-}
-
-interface WriteoffSummary {
-  date: string;
-  supplyName: string;
-  quantityGrams: number;
-  reason: string;
-  notes: string;
-  valueCop: number;
-}
-
-export function ProductionCenterDashboard({ storeId, startDate, endDate, totalDays }: Props) {
-  const theme = useTheme();
-  const { transferRepo, storeRepo, writeoffRepo, productionRecordRepo, supplyRepo, saleRepo, productRepo } = useDI();
-  const { products: cachedProducts } = useMasterDataStore();
+export function ProductionCenterDashboard({ storeId, startDate, endDate }: Props) {
+  const { saleRepo } = useDI();
 
   const [loading, setLoading] = useState(true);
-
-  // Global 6K Sales Metrics
-  const [globalSalesUnits, setGlobalSalesUnits] = useState(0);
-  const [globalDailyAvgUnits, setGlobalDailyAvgUnits] = useState(0);
-  const [globalSalesPesos, setGlobalSalesPesos] = useState(0);
-  const [globalFlavors, setGlobalFlavors] = useState<GlobalFlavorSummary[]>([]);
-
-  // Shipments (Despachos)
-  const [totalProducedKg, setTotalProducedKg] = useState(0);
-  const [dailyAvgProducedKg, setDailyAvgProducedKg] = useState(0);
-  const [totalShipmentsCount, setTotalShipmentsCount] = useState(0);
-  const [totalShipmentKg, setTotalShipmentKg] = useState(0);
-  const [totalShipmentValue, setTotalShipmentValue] = useState(0);
-
-  // Writeoffs
-  const [totalWriteoffKg, setTotalWriteoffKg] = useState(0);
-  const [totalWriteoffValue, setTotalWriteoffValue] = useState(0);
-
-  const [shipmentsByStore, setShipmentsByStore] = useState<ShipmentSummary[]>([]);
-  const [productionList, setProductionList] = useState<ProductionSummary[]>([]);
-  const [recentWriteoffs, setRecentWriteoffs] = useState<WriteoffSummary[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [data, setData] = useState<CpOperationsDashboardData | null>(null);
 
   const loadProductionData = useCallback(async () => {
     if (!storeId) return;
@@ -84,166 +29,19 @@ export function ProductionCenterDashboard({ storeId, startDate, endDate, totalDa
       setLoading(false);
       return;
     }
+
     setLoading(true);
+    setErrorMsg(null);
     try {
-      // 1. Fetch Global 6K Sales (Consolidado de todas las sedes)
-      const [globalSales, dbProducts, allStores, outgoingTransfers, prodRecords, writeoffs, supplies] = await Promise.all([
-        saleRepo.getByDateRange('consolidado', startDate, endDate),
-        cachedProducts.length > 0 ? cachedProducts : productRepo.getAll(),
-        storeRepo.getAll(),
-        transferRepo.getReceivedByOrigin(storeId, startDate, endDate),
-        productionRecordRepo.getByDateRange(storeId, startDate, endDate),
-        writeoffRepo.getByStore(storeId),
-        supplyRepo.getAll(),
-      ]);
-
-      const productMap = new Map<string, string>(dbProducts.map((p: Product) => [p.id, p.name]));
-      const storeMap = new Map<string, string>(allStores.map((s: Store) => [s.id, s.name]));
-      const supplyMap = new Map<string, string>(supplies.map((s: Supply) => [s.id, s.name]));
-      const supplyCostMap = new Map<string, number>(supplies.map((s: Supply) => [
-        s.id,
-        s.gramsPerBag > 0 ? (s.productionCostCop ?? 0) / s.gramsPerBag : 5
-      ]));
-
-      // Aggregate Global 6K Sales by Flavor
-      let globalUnitsSum = 0;
-      let globalPesosSum = 0;
-      const flavorMap = new Map<string, { units: number; pesos: number }>();
-
-      for (const sale of globalSales) {
-        globalUnitsSum += sale.totalPortions;
-        globalPesosSum += sale.totalAmount;
-
-        for (const item of sale.items) {
-          const name = (productMap.get(item.productId) ?? item.productId).toUpperCase();
-          const existing = flavorMap.get(name) ?? { units: 0, pesos: 0 };
-          existing.units += item.quantity || item.portions || 1;
-          existing.pesos += item.subtotal;
-          flavorMap.set(name, existing);
-        }
-      }
-
-      setGlobalSalesUnits(globalUnitsSum);
-      setGlobalSalesPesos(globalPesosSum);
-      setGlobalDailyAvgUnits(totalDays > 0 ? Math.round((globalUnitsSum / totalDays) * 10) / 10 : 0);
-
-      const globalFlavorList: GlobalFlavorSummary[] = Array.from(flavorMap.entries()).map(([flavorName, data]) => ({
-        flavorName,
-        totalUnits: data.units,
-        dailyAvgUnits: totalDays > 0 ? Math.round((data.units / totalDays) * 10) / 10 : 0,
-        totalPesos: data.pesos,
-        percentage: globalUnitsSum > 0 ? Math.round((data.units / globalUnitsSum) * 1000) / 10 : 0,
-      })).sort((a, b) => b.totalUnits - a.totalUnits);
-
-      setGlobalFlavors(globalFlavorList);
-
-      // 2. Calculate Outgoing Shipments by Target Store
-      const storeShipmentMap = new Map<string, { count: number; quantityGrams: number; value: number }>();
-      let totalShipVal = 0;
-      let totalShipCnt = 0;
-      let totalShipGramsSum = 0;
-
-      for (const transfer of outgoingTransfers) {
-        totalShipCnt += 1;
-        const targetId = transfer.toStoreId;
-        const existing = storeShipmentMap.get(targetId) ?? { count: 0, quantityGrams: 0, value: 0 };
-        existing.count += 1;
-
-        let transferVal = transfer.totalPriceCop ?? transfer.totalCostCop ?? 0;
-        let transferGrams = 0;
-
-        for (const item of transfer.items) {
-          const itemGrams = item.bagsToSend * (item.gramsPerBagSnapshot ?? 1000);
-          transferGrams += itemGrams;
-          if (transferVal === 0) {
-            const unitCost = supplyCostMap.get(item.supplyId) ?? 5;
-            transferVal += itemGrams * unitCost;
-          }
-        }
-
-        existing.quantityGrams += transferGrams;
-        existing.value += transferVal;
-        totalShipVal += transferVal;
-        totalShipGramsSum += transferGrams;
-        storeShipmentMap.set(targetId, existing);
-      }
-
-      setTotalShipmentsCount(totalShipCnt);
-      setTotalShipmentValue(totalShipVal);
-      setTotalShipmentKg(Math.round((totalShipGramsSum / 1000) * 10) / 10);
-
-      const shipmentList: ShipmentSummary[] = Array.from(storeShipmentMap.entries()).map(([targetId, data]) => ({
-        storeName: storeMap.get(targetId) ?? 'Sede Desconocida',
-        transferCount: data.count,
-        totalQuantityKg: Math.round((data.quantityGrams / 1000) * 10) / 10,
-        totalValueCop: Math.round(data.value),
-        percentage: totalShipVal > 0 ? Math.round((data.value / totalShipVal) * 1000) / 10 : 0,
-      })).sort((a, b) => b.totalValueCop - a.totalValueCop);
-
-      setShipmentsByStore(shipmentList);
-
-      // 3. Production Records
-      const prodMap = new Map<string, number>();
-      let totalProdGrams = 0;
-
-      for (const rec of prodRecords) {
-        const recipeId = rec.productionRecipeId;
-        const currentGrams = prodMap.get(recipeId) ?? 0;
-        prodMap.set(recipeId, currentGrams + rec.totalGramsProduced);
-        totalProdGrams += rec.totalGramsProduced;
-      }
-
-      const totalProdKgVal = Math.round((totalProdGrams / 1000) * 10) / 10;
-      setTotalProducedKg(totalProdKgVal);
-      setDailyAvgProducedKg(Math.round((totalProdKgVal / totalDays) * 10) / 10);
-
-      const prodList: ProductionSummary[] = Array.from(prodMap.entries()).map(([recipeId, grams]) => {
-        const totalKg = Math.round((grams / 1000) * 10) / 10;
-        return {
-          supplyName: supplyMap.get(recipeId) ?? 'Masa Producida',
-          totalGrams: grams,
-          totalKg,
-          dailyAvgKg: Math.round((totalKg / totalDays) * 10) / 10,
-        };
-      }).sort((a, b) => b.totalKg - a.totalKg);
-
-      setProductionList(prodList);
-
-      // 4. Writeoffs in Production Center
-      let writeoffGramsSum = 0;
-      let writeoffValueSum = 0;
-      const writeoffList: WriteoffSummary[] = [];
-
-      for (const w of writeoffs) {
-        const wCreated = w.createdAt ?? '';
-        const wDate = wCreated.substring(0, 10);
-        if (wDate < startDate || wDate > endDate) continue;
-
-        writeoffGramsSum += w.quantityGrams;
-        const supId = w.supplyId ?? '';
-        const unitCost = supplyCostMap.get(supId) ?? 5;
-        const val = w.quantityGrams * unitCost;
-        writeoffValueSum += val;
-
-        writeoffList.push({
-          date: wCreated,
-          supplyName: supplyMap.get(supId) ?? 'Insumo',
-          quantityGrams: w.quantityGrams,
-          reason: w.reason,
-          notes: w.notes ?? '',
-          valueCop: Math.round(val),
-        });
-      }
-
-      setTotalWriteoffKg(Math.round((writeoffGramsSum / 1000) * 10) / 10);
-      setTotalWriteoffValue(Math.round(writeoffValueSum));
-      setRecentWriteoffs(writeoffList.slice(0, 10));
-    } catch (error) {
-      console.error('Error loading production dashboard data:', error);
+      const result = await saleRepo.getCpOperationsDashboard(storeId, startDate, endDate);
+      setData(result);
+    } catch (error: any) {
+      console.error('Error loading CP operations dashboard:', error);
+      setErrorMsg(error?.message || 'No se pudo cargar el consolidado operativo.');
     } finally {
       setLoading(false);
     }
-  }, [cachedProducts, endDate, productRepo, productionRecordRepo, saleRepo, startDate, storeId, storeRepo, supplyRepo, totalDays, transferRepo, writeoffRepo]);
+  }, [endDate, saleRepo, startDate, storeId]);
 
   useEffect(() => {
     loadProductionData();
@@ -253,55 +51,90 @@ export function ProductionCenterDashboard({ storeId, startDate, endDate, totalDa
     return <LoadingIndicator message="Cargando consolidado 6K y despachos de planta..." />;
   }
 
+  if (errorMsg || !data) {
+    return (
+      <Card style={styles.sectionCard}>
+        <Card.Content>
+          <EmptyState icon="alert-circle-outline" title="No disponible" subtitle={errorMsg ?? 'Sin datos'} />
+        </Card.Content>
+      </Card>
+    );
+  }
+
+  const { operatingDays, networkSales, shipments, production } = data;
+
   return (
     <View style={styles.container}>
-      {/* SECTION 1: GLOBAL 6K SALES CONSOLIDATED (Prioridad 1) */}
+      {/* SECTION 1: NETWORK CONSOLIDATED PIZZA SALES & FLAVOR MIX */}
       <Card style={[styles.sectionCard, styles.priorityCard]} mode="elevated">
         <Card.Content>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <View style={styles.headerRow}>
             <View style={{ flex: 1 }}>
               <Text variant="titleMedium" style={[styles.cardTitle, { color: '#E63946' }]}>
                 🌟 CONSOLIDADO DE VENTAS 6K (TODAS LAS SEDES)
               </Text>
               <Text variant="bodySmall" style={styles.cardSubtitle}>
-                Consumo global de pizzas en la red 6K para planeación de producción
+                Demanda real de pizza en toda la red ({operatingDays} días operados en el período)
               </Text>
             </View>
           </View>
 
           <View style={styles.kpiRow}>
-            <KpiCard icon="pizza" label="Ventas Totales 6K" value={`${globalSalesUnits.toLocaleString()} uds`} color="#FF9800" />
-            <KpiCard icon="speedometer" label="Promedio Diario 6K" value={`${globalDailyAvgUnits} uds/día`} color="#4CAF50" />
-            <KpiCard icon="cash-multiple" label="Facturación 6K" value={formatCOP(globalSalesPesos)} color="#9C27B0" />
+            <KpiCard
+              icon="pizza"
+              label="Porciones Pizza Red"
+              value={`${Number(networkSales.totalPortions).toLocaleString()} porc.`}
+              color="#FF9800"
+            />
+            <KpiCard
+              icon="speedometer"
+              label="Promedio Diario Red"
+              value={`${Number(networkSales.dailyAvgPortions).toFixed(1)} porc./día`}
+              color="#4CAF50"
+            />
+            <KpiCard
+              icon="cash-multiple"
+              label="Facturación Red 6K"
+              value={formatCOP(Number(networkSales.totalPesos))}
+              color="#9C27B0"
+            />
           </View>
 
-          <Divider style={{ marginVertical: 12, backgroundColor: 'rgba(255,255,255,0.1)' }} />
+          <Divider style={styles.divider} />
 
-          <Text variant="labelMedium" style={{ fontWeight: 'bold', color: '#F5F0EB', marginBottom: 8 }}>
-            DEMANDA GLOBAL POR SABOR EN TODO 6K:
+          <Text variant="labelMedium" style={styles.subTitle}>
+            MIX DE SABORES DE PIZZA (GUÍA DE INSUMOS PARA PLANTA):
           </Text>
 
           <View style={styles.tableHeader}>
-            <Text style={[styles.colHeader, { flex: 2.5 }]}>SABOR / PRODUCTO</Text>
-            <Text style={[styles.colHeader, { flex: 1.8, textAlign: 'right' }]}>UNIDADES 6K</Text>
-            <Text style={[styles.colHeader, { flex: 1.8, textAlign: 'right' }]}>PROM. DÍA</Text>
-            <Text style={[styles.colHeader, { flex: 2.2, textAlign: 'right' }]}>VENTA COP</Text>
-            <Text style={[styles.colHeader, { flex: 1.2, textAlign: 'right' }]}>% RED</Text>
+            <Text style={[styles.colHeader, { flex: 2.6 }]}>SABOR DE PIZZA</Text>
+            <Text style={[styles.colHeader, { flex: 1.5, textAlign: 'right' }]}>PORCIONES</Text>
+            <Text style={[styles.colHeader, { flex: 1.5, textAlign: 'right' }]}>PROM. DÍA</Text>
+            <Text style={[styles.colHeader, { flex: 2.1, textAlign: 'right' }]}>VENTA COP</Text>
+            <Text style={[styles.colHeader, { flex: 1.1, textAlign: 'right' }]}>% MIX</Text>
           </View>
 
-          {globalFlavors.length === 0 ? (
-            <EmptyState icon="pizza-off" title="Sin ventas consolidadas" subtitle="No hay ventas registradas en la red 6K en el período" />
+          {networkSales.flavors.length === 0 ? (
+            <EmptyState
+              icon="pizza-off"
+              title="Sin ventas de pizza"
+              subtitle="No hay ventas registradas en la red 6K durante este período."
+            />
           ) : (
-            globalFlavors.map((row) => (
+            networkSales.flavors.map((row) => (
               <View key={row.flavorName} style={styles.tableRow}>
-                <Text style={[styles.cellText, { flex: 2.5, fontWeight: '600' }]}>{row.flavorName}</Text>
-                <Text style={[styles.cellText, { flex: 1.8, textAlign: 'right' }]}>{row.totalUnits.toLocaleString()}</Text>
-                <Text style={[styles.cellText, { flex: 1.8, textAlign: 'right', fontWeight: 'bold', color: '#4CAF50' }]}>
-                  {row.dailyAvgUnits.toFixed(1)}
+                <Text style={[styles.cellText, { flex: 2.6, fontWeight: '600' }]}>{row.flavorName}</Text>
+                <Text style={[styles.cellText, { flex: 1.5, textAlign: 'right' }]}>
+                  {Number(row.totalPortions).toLocaleString()}
                 </Text>
-                <Text style={[styles.cellText, { flex: 2.2, textAlign: 'right' }]}>{formatCOP(row.totalPesos)}</Text>
-                <Text style={[styles.cellText, { flex: 1.2, textAlign: 'right', fontWeight: 'bold', color: '#E63946' }]}>
-                  {row.percentage}%
+                <Text style={[styles.cellText, { flex: 1.5, textAlign: 'right', fontWeight: 'bold', color: '#4CAF50' }]}>
+                  {Number(row.dailyAvgPortions).toFixed(1)}
+                </Text>
+                <Text style={[styles.cellText, { flex: 2.1, textAlign: 'right' }]}>
+                  {formatCOP(Number(row.totalPesos))}
+                </Text>
+                <Text style={[styles.cellText, { flex: 1.1, textAlign: 'right', fontWeight: 'bold', color: '#E63946' }]}>
+                  {Number(row.percentage).toFixed(1)}%
                 </Text>
               </View>
             ))
@@ -309,132 +142,166 @@ export function ProductionCenterDashboard({ storeId, startDate, endDate, totalDa
         </Card.Content>
       </Card>
 
-      {/* SECTION 2: SHIPMENTS & DISPATCHES FROM PLANT (Prioridad 2 - Alta Relevancia) */}
+      {/* SECTION 2: PLANT SHIPMENTS & TOP SUPPLIES DISPATCHED */}
       <Card style={[styles.sectionCard, styles.shipmentsCard]} mode="elevated">
         <Card.Content>
           <Text variant="titleMedium" style={[styles.cardTitle, { color: '#2196F3' }]}>
-            🚚 ENVÍOS Y DESPACHOS DE PLANTA A TIENDAS
+            🚚 ENVÍOS Y FACTURACIÓN INTERNA DE PLANTA A TIENDAS
           </Text>
           <Text variant="bodySmall" style={styles.cardSubtitle}>
-            Consolidado de traslados y abastecimiento despachado hacia los locales
+            Traslados recibidos por los locales y principales insumos despachados
           </Text>
 
           <View style={styles.kpiRow}>
-            <KpiCard icon="truck-delivery" label="Despachos Realizados" value={`${totalShipmentsCount} envíos`} color="#2196F3" />
-            <KpiCard icon="weight-kilogram" label="Volumen Enviado" value={`${totalShipmentKg} Kg`} color="#FF9800" />
-            <KpiCard icon="cash-check" label="Valor Despachado" value={formatCOP(totalShipmentValue)} color="#4CAF50" />
+            <KpiCard
+              icon="truck-delivery"
+              label="Despachos Recibidos"
+              value={`${shipments.totalCount} envíos`}
+              color="#2196F3"
+            />
+            <KpiCard
+              icon="cash-check"
+              label="Facturación Interna CP"
+              value={formatCOP(Number(shipments.totalValueCop))}
+              color="#4CAF50"
+            />
+            <KpiCard
+              icon="receipt"
+              label="Promedio por Envío"
+              value={formatCOP(Number(shipments.avgTicketCop))}
+              color="#FF9800"
+            />
           </View>
 
-          <Divider style={{ marginVertical: 12, backgroundColor: 'rgba(255,255,255,0.1)' }} />
+          <Divider style={styles.divider} />
+
+          <Text variant="labelMedium" style={styles.subTitle}>
+            PARTICIPACIÓN POR SEDE DESTINO:
+          </Text>
 
           <View style={styles.tableHeader}>
-            <Text style={[styles.colHeader, { flex: 2.5 }]}>SEDE DESTINO</Text>
+            <Text style={[styles.colHeader, { flex: 2.6 }]}>SEDE DESTINO</Text>
             <Text style={[styles.colHeader, { flex: 1.2, textAlign: 'right' }]}>ENVÍOS</Text>
-            <Text style={[styles.colHeader, { flex: 1.8, textAlign: 'right' }]}>VOLUMEN (KG)</Text>
-            <Text style={[styles.colHeader, { flex: 2.2, textAlign: 'right' }]}>VALOR COP</Text>
-            <Text style={[styles.colHeader, { flex: 1.2, textAlign: 'right' }]}>% TOTAL</Text>
+            <Text style={[styles.colHeader, { flex: 2.3, textAlign: 'right' }]}>FACTURACIÓN COP</Text>
+            <Text style={[styles.colHeader, { flex: 1.2, textAlign: 'right' }]}>% DEMANDA</Text>
           </View>
 
-          {shipmentsByStore.length === 0 ? (
-            <EmptyState icon="truck-outline" title="Sin despachos" subtitle="No se registraron envíos en este período" />
+          {shipments.byStore.length === 0 ? (
+            <EmptyState icon="truck-outline" title="Sin despachos" subtitle="No se registraron envíos recibidos en este período." />
           ) : (
-            shipmentsByStore.map((s) => (
+            shipments.byStore.map((s) => (
               <View key={s.storeName} style={styles.tableRow}>
-                <Text style={[styles.cellText, { flex: 2.5, fontWeight: '600', color: '#F5F0EB' }]}>{s.storeName}</Text>
+                <Text style={[styles.cellText, { flex: 2.6, fontWeight: '600' }]}>{s.storeName}</Text>
                 <Text style={[styles.cellText, { flex: 1.2, textAlign: 'right' }]}>{s.transferCount}</Text>
-                <Text style={[styles.cellText, { flex: 1.8, textAlign: 'right', fontWeight: 'bold', color: '#2196F3' }]}>
-                  {s.totalQuantityKg} Kg
+                <Text style={[styles.cellText, { flex: 2.3, textAlign: 'right', fontWeight: '600' }]}>
+                  {formatCOP(Number(s.totalValueCop))}
                 </Text>
-                <Text style={[styles.cellText, { flex: 2.2, textAlign: 'right' }]}>{formatCOP(s.totalValueCop)}</Text>
                 <Text style={[styles.cellText, { flex: 1.2, textAlign: 'right', fontWeight: 'bold', color: '#4CAF50' }]}>
-                  {s.percentage}%
+                  {Number(s.percentage).toFixed(1)}%
                 </Text>
               </View>
             ))
           )}
+
+          {shipments.topSupplies.length > 0 && (
+            <>
+              <Divider style={styles.divider} />
+
+              <Text variant="labelMedium" style={styles.subTitle}>
+                TOP INSUMOS DESPACHADOS A TIENDAS:
+              </Text>
+
+              <View style={styles.tableHeader}>
+                <Text style={[styles.colHeader, { flex: 2.6 }]}>INSUMO</Text>
+                <Text style={[styles.colHeader, { flex: 1.5, textAlign: 'right' }]}>BOLSAS / UDS</Text>
+                <Text style={[styles.colHeader, { flex: 1.5, textAlign: 'right' }]}>PESO EQUIV.</Text>
+                <Text style={[styles.colHeader, { flex: 2.1, textAlign: 'right' }]}>VALOR COP</Text>
+              </View>
+
+              {shipments.topSupplies.map((sup) => (
+                <View key={sup.supplyName} style={styles.tableRow}>
+                  <Text style={[styles.cellText, { flex: 2.6, fontWeight: '600' }]}>{sup.supplyName}</Text>
+                  <Text style={[styles.cellText, { flex: 1.5, textAlign: 'right', color: '#2196F3', fontWeight: 'bold' }]}>
+                    {Number(sup.totalBags).toLocaleString()} {sup.unit.startsWith('GRAM') ? 'bolsas' : 'uds'}
+                  </Text>
+                  <Text style={[styles.cellText, { flex: 1.5, textAlign: 'right', color: 'rgba(245,240,235,0.75)' }]}>
+                    {sup.totalKg !== null ? `${Number(sup.totalKg).toLocaleString()} Kg` : '—'}
+                  </Text>
+                  <Text style={[styles.cellText, { flex: 2.1, textAlign: 'right' }]}>
+                    {formatCOP(Number(sup.totalValueCop))}
+                  </Text>
+                </View>
+              ))}
+            </>
+          )}
         </Card.Content>
       </Card>
 
-      {/* SECTION 3: PLANT PRODUCTION & WRITEOFFS */}
+      {/* SECTION 3: REGISTERED PLANT PRODUCTION BY REAL RECIPE */}
       <Card style={styles.sectionCard} mode="elevated">
         <Card.Content>
-          <Text variant="titleMedium" style={styles.cardTitle}>
-            🏭 PRODUCCIÓN Y RENDIMIENTO EN PLANTA ({totalDays} DÍAS)
-          </Text>
-          <Text variant="bodySmall" style={styles.cardSubtitle}>
-            Masa e insumos preparados en el centro de producción
-          </Text>
-
-          <View style={styles.kpiRow}>
-            <KpiCard icon="factory" label="Masa Producida" value={`${totalProducedKg} Kg`} color="#2196F3" />
-            <KpiCard icon="speedometer" label="Promedio Diario" value={`${dailyAvgProducedKg} Kg/día`} color="#4CAF50" />
-            <KpiCard icon="alert-circle-outline" label="Mermas en Planta" value={`${totalWriteoffKg} Kg (${formatCOP(totalWriteoffValue)})`} color="#E63946" />
+          <View style={styles.headerRow}>
+            <View style={{ flex: 1 }}>
+              <Text variant="titleMedium" style={styles.cardTitle}>
+                🏭 LOTES PRODUCIDOS EN PLANTA POR RECETA
+              </Text>
+              <Text variant="bodySmall" style={styles.cardSubtitle}>
+                Órdenes de transformación registradas en el Centro de Producción
+              </Text>
+            </View>
+            {production.totalOrders > 0 && (
+              <Chip compact mode="flat" style={styles.summaryChip} textStyle={{ fontSize: 11, color: '#F5F0EB', fontWeight: 'bold' }}>
+                {production.totalOrders} órdenes · {Number(production.totalBatches).toFixed(1)} lotes
+              </Chip>
+            )}
           </View>
-
-          <Divider style={{ marginVertical: 12, backgroundColor: 'rgba(255,255,255,0.1)' }} />
 
           <View style={styles.tableHeader}>
-            <Text style={[styles.colHeader, { flex: 3 }]}>INSUMO PROCESADO</Text>
-            <Text style={[styles.colHeader, { flex: 2, textAlign: 'right' }]}>TOTAL KG</Text>
-            <Text style={[styles.colHeader, { flex: 2, textAlign: 'right' }]}>PROM. DIARIO</Text>
+            <Text style={[styles.colHeader, { flex: 3 }]}>RECETA PROCESADA</Text>
+            <Text style={[styles.colHeader, { flex: 1.2, textAlign: 'right' }]}>ÓRDENES</Text>
+            <Text style={[styles.colHeader, { flex: 1.4, textAlign: 'right' }]}>LOTES</Text>
+            <Text style={[styles.colHeader, { flex: 1.8, textAlign: 'right' }]}>VOLUMEN</Text>
           </View>
 
-          {productionList.length === 0 ? (
-            <EmptyState icon="factory" title="Sin producciones" subtitle="No se registran órdenes de producción en el período" />
+          {production.recipes.length === 0 ? (
+            <EmptyState
+              icon="factory"
+              title="Sin producciones registradas"
+              subtitle="No se registran órdenes de producción en este período."
+            />
           ) : (
-            productionList.map((p) => (
-              <View key={p.supplyName} style={styles.tableRow}>
-                <Text style={[styles.cellText, { flex: 3, fontWeight: '600' }]}>{p.supplyName}</Text>
-                <Text style={[styles.cellText, { flex: 2, textAlign: 'right', fontWeight: 'bold' }]}>{p.totalKg} Kg</Text>
-                <Text style={[styles.cellText, { flex: 2, textAlign: 'right', color: '#4CAF50', fontWeight: 'bold' }]}>
-                  {p.dailyAvgKg} Kg/día
+            production.recipes.map((rec) => (
+              <View key={`${rec.recipeName}-${rec.unit}`} style={styles.tableRow}>
+                <Text style={[styles.cellText, { flex: 3, fontWeight: '600' }]}>{rec.recipeName}</Text>
+                <Text style={[styles.cellText, { flex: 1.2, textAlign: 'right', color: 'rgba(245,240,235,0.75)' }]}>
+                  {rec.ordersCount}
+                </Text>
+                <Text style={[styles.cellText, { flex: 1.4, textAlign: 'right', fontWeight: 'bold', color: '#4CAF50' }]}>
+                  {Number(rec.totalBatches).toFixed(1)}
+                </Text>
+                <Text style={[styles.cellText, { flex: 1.8, textAlign: 'right', fontWeight: 'bold' }]}>
+                  {rec.unit.startsWith('UNIDAD')
+                    ? `${Number(rec.totalBatches).toLocaleString()} uds`
+                    : `${Number(rec.totalKg).toLocaleString()} Kg`}
                 </Text>
               </View>
             ))
           )}
         </Card.Content>
       </Card>
-
-      {/* Tabla Mermas */}
-      {recentWriteoffs.length > 0 && (
-        <Card style={styles.sectionCard}>
-          <Card.Content>
-            <Text variant="titleMedium" style={styles.cardTitle}>
-              CONTROL DE MERMAS Y BAJAS EN PLANTA
-            </Text>
-            <Text variant="bodySmall" style={styles.cardSubtitle}>
-              Pérdidas registradas en el proceso productivo
-            </Text>
-
-            <View style={styles.tableHeader}>
-              <Text style={[styles.colHeader, { flex: 1.5 }]}>FECHA</Text>
-              <Text style={[styles.colHeader, { flex: 2 }]}>INSUMO</Text>
-              <Text style={[styles.colHeader, { flex: 1.8 }]}>MOTIVO</Text>
-              <Text style={[styles.colHeader, { flex: 1.8, textAlign: 'right' }]}>CANTIDAD</Text>
-              <Text style={[styles.colHeader, { flex: 2, textAlign: 'right' }]}>VALOR COP</Text>
-            </View>
-
-            {recentWriteoffs.map((w, idx) => (
-              <View key={idx} style={styles.tableRow}>
-                <Text style={[styles.cellText, { flex: 1.5 }]}>{formatDate(w.date.substring(0, 10))}</Text>
-                <Text style={[styles.cellText, { flex: 2, fontWeight: '600' }]}>{w.supplyName}</Text>
-                <Text style={[styles.cellText, { flex: 1.8 }]}>{w.reason}</Text>
-                <Text style={[styles.cellText, { flex: 1.8, textAlign: 'right', color: '#E63946', fontWeight: 'bold' }]}>
-                  {(w.quantityGrams / 1000).toFixed(1)} Kg
-                </Text>
-                <Text style={[styles.cellText, { flex: 2, textAlign: 'right' }]}>{formatCOP(w.valueCop)}</Text>
-              </View>
-            ))}
-          </Card.Content>
-        </Card>
-      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    paddingVertical: 8,
+    paddingVertical: 4,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 8,
   },
   priorityCard: {
     borderLeftWidth: 4,
@@ -448,6 +315,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 8,
     marginVertical: 4,
+  },
+  divider: {
+    marginVertical: 12,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  subTitle: {
+    fontWeight: 'bold',
+    color: '#F5F0EB',
+    marginBottom: 6,
+  },
+  summaryChip: {
+    backgroundColor: '#2A2A2A',
   },
   sectionCard: {
     backgroundColor: '#1E1E1E',

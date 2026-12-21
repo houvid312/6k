@@ -1,6 +1,7 @@
 import { supabase } from '../../lib/supabase';
-import { ProductionRecord, ProductionRecordItem } from '../../domain/entities';
+import { ProductionRecord } from '../../domain/entities';
 import { IProductionRecordRepository } from '../../domain/interfaces/repositories';
+import { colombiaDateRangeToUtc } from '../../utils/dates';
 
 interface RecordRow {
   id: string;
@@ -78,40 +79,57 @@ export class SupabaseProductionRecordRepository implements IProductionRecordRepo
       .order('created_at', { ascending: false });
     if (error) throw error;
 
-    const records: ProductionRecord[] = [];
-    for (const row of rows as RecordRow[]) {
-      const { data: items, error: itemsError } = await supabase
-        .from('production_record_items')
-        .select('*')
-        .eq('production_record_id', row.id);
-      if (itemsError) throw itemsError;
-      records.push(toEntity(row, items as ItemRow[]));
-    }
-    return records;
+    return this.hydrateRecords((rows as RecordRow[]) ?? []);
   }
 
   async getByDateRange(storeId: string, from: string, to: string): Promise<ProductionRecord[]> {
-    const fromTs = from.includes('T') ? from : `${from}T00:00:00`;
-    const toTs = to.includes('T') ? to : `${to}T23:59:59`;
+    const { fromUtc, toUtc } =
+      from.includes('T') || to.includes('T')
+        ? {
+            fromUtc: from.includes('T') ? from : `${from}T00:00:00`,
+            toUtc: to.includes('T') ? to : `${to}T23:59:59`,
+          }
+        : colombiaDateRangeToUtc(from, to);
 
     const { data: rows, error } = await supabase
       .from('production_records')
       .select('*')
       .eq('store_id', storeId)
-      .gte('created_at', fromTs)
-      .lte('created_at', toTs)
+      .gte('created_at', fromUtc)
+      .lte('created_at', toUtc)
       .order('created_at', { ascending: false });
     if (error) throw error;
 
-    const records: ProductionRecord[] = [];
-    for (const row of rows as RecordRow[]) {
-      const { data: items, error: itemsError } = await supabase
-        .from('production_record_items')
-        .select('*')
-        .eq('production_record_id', row.id);
-      if (itemsError) throw itemsError;
-      records.push(toEntity(row, items as ItemRow[]));
+    return this.hydrateRecords((rows as RecordRow[]) ?? []);
+  }
+
+  private async hydrateRecords(rows: RecordRow[]): Promise<ProductionRecord[]> {
+    if (rows.length === 0) return [];
+
+    const recordIds = rows.map((r) => r.id);
+    const chunks: string[][] = [];
+    for (let i = 0; i < recordIds.length; i += 80) {
+      chunks.push(recordIds.slice(i, i + 80));
     }
-    return records;
+
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunk) => {
+        const { data, error } = await supabase
+          .from('production_record_items')
+          .select('*')
+          .in('production_record_id', chunk);
+        if (error) throw error;
+        return (data as ItemRow[]) ?? [];
+      })
+    );
+
+    const itemsByRecord = new Map<string, ItemRow[]>();
+    for (const item of chunkResults.flat()) {
+      const list = itemsByRecord.get(item.production_record_id) ?? [];
+      list.push(item);
+      itemsByRecord.set(item.production_record_id, list);
+    }
+
+    return rows.map((row) => toEntity(row, itemsByRecord.get(row.id) ?? []));
   }
 }

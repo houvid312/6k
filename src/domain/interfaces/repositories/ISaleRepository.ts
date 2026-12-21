@@ -32,6 +32,64 @@ export interface AccountingPnL {
   bankSales: number;
 }
 
+export interface HistoricalMonthlyPortionRow {
+  yearMonth: string; // 'YYYY-MM'
+  storeId: string | null;
+  storeKey: string;
+  storeLabel: string;
+  totalPortions: number | null;
+  operatingDays: number | null;
+  dailyAvgPortions: number;
+  totalPesos: number | null;
+  source: 'HISTORICO' | 'EXCEL_PRE_APP' | 'APP';
+}
+
+export interface CpOperationsDashboardData {
+  calendarDays: number;
+  operatingDays: number;
+  networkSales: {
+    totalPortions: number;
+    dailyAvgPortions: number;
+    totalPesos: number;
+    flavors: {
+      flavorName: string;
+      totalPortions: number;
+      dailyAvgPortions: number;
+      totalPesos: number;
+      percentage: number;
+    }[];
+  };
+  shipments: {
+    totalCount: number;
+    totalValueCop: number;
+    avgTicketCop: number;
+    byStore: {
+      storeName: string;
+      transferCount: number;
+      totalValueCop: number;
+      percentage: number;
+    }[];
+    topSupplies: {
+      supplyName: string;
+      unit: string;
+      totalBags: number;
+      totalKg: number | null;
+      totalValueCop: number;
+    }[];
+  };
+  production: {
+    totalOrders: number;
+    totalBatches: number;
+    recipes: {
+      recipeName: string;
+      unit: string;
+      ordersCount: number;
+      totalBatches: number;
+      totalKg: number;
+    }[];
+  };
+}
+
 export interface ISaleRepository {
   getAll(storeId?: string): Promise<Sale[]>;
   getById(id: string): Promise<Sale | null>;
@@ -48,4 +106,6 @@ export interface ISaleRepository {
   getDailySummary(storeId: string, date: string): Promise<DailySummary>;
   getDashboardMetrics(storeId: string, startDate: string, endDate: string): Promise<DashboardMetrics>;
   getAccountingPnL(storeId: string, startDate: string, endDate: string): Promise<AccountingPnL>;
+  getHistoricalMonthlyPortions(startMonth?: string, endMonth?: string): Promise<HistoricalMonthlyPortionRow[]>;
+  getCpOperationsDashboard(cpStoreId: string, startDate: string, endDate: string): Promise<CpOperationsDashboardData>;
 }

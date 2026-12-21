@@ -7,6 +7,7 @@ import { KpiCard } from '../../../src/components/common/KpiCard';
 import { LoadingIndicator } from '../../../src/components/common/LoadingIndicator';
 import { FlavorDistributionChart, FlavorSegment } from '../../../src/components/dashboard/FlavorDistributionChart';
 import { ProductionCenterDashboard } from '../../../src/components/dashboard/ProductionCenterDashboard';
+import { HistoricalPortionsView } from '../../../src/components/dashboard/HistoricalPortionsView';
 import { useDI } from '../../../src/di/providers';
 import { useAppStore } from '../../../src/stores/useAppStore';
 import { useMasterDataStore } from '../../../src/stores/useMasterDataStore';
@@ -55,6 +56,8 @@ export default function DashboardScreen() {
   const LAUNCH_DATE = '2026-08-01'; // Default launch date for 6K Pizza app
 
   type FilterPreset = 'launch' | 'month' | 'year' | 'custom';
+  type CpDashboardTab = 'operacion' | 'historico';
+  const [cpTab, setCpTab] = useState<CpDashboardTab>('operacion');
   const [filterPreset, setFilterPreset] = useState<FilterPreset>('launch');
   const [startDateStr, setStartDateStr] = useState<string>(LAUNCH_DATE);
   const [endDateStr, setEndDateStr] = useState<string>(todayStr);
@@ -106,28 +109,28 @@ export default function DashboardScreen() {
   };
 
   const loadDashboardData = useCallback(async () => {
-    if (!selectedStoreId || isProductionCenter) {
-      setLoading(false);
-      return;
-    }
-
     const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
     if (!DATE_REGEX.test(startDateStr) || !DATE_REGEX.test(endDateStr)) {
       setLoading(false);
       return;
     }
 
+    const startObj = new Date(`${startDateStr}T00:00:00-05:00`);
+    const endObj = new Date(`${endDateStr}T23:59:59-05:00`);
+    if (isNaN(startObj.getTime()) || isNaN(endObj.getTime())) {
+      setLoading(false);
+      return;
+    }
+    const daysCount = Math.max(1, Math.ceil((endObj.getTime() - startObj.getTime()) / (1000 * 3600 * 24)));
+    setTotalDays(daysCount);
+
+    if (!selectedStoreId || isProductionCenter) {
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     try {
-      // Calculate exact operating days between startDateStr and endDateStr
-      const startObj = new Date(`${startDateStr}T00:00:00-05:00`);
-      const endObj = new Date(`${endDateStr}T23:59:59-05:00`);
-      if (isNaN(startObj.getTime()) || isNaN(endObj.getTime())) {
-        setLoading(false);
-        return;
-      }
-      const daysCount = Math.max(1, Math.ceil((endObj.getTime() - startObj.getTime()) / (1000 * 3600 * 24)));
-      setTotalDays(daysCount);
 
       const metrics = await saleRepo.getDashboardMetrics(selectedStoreId, startDateStr, endDateStr);
 
@@ -257,7 +260,34 @@ export default function DashboardScreen() {
         <StoreSelector />
       </View>
 
-      {/* Date Filter Preset Controls */}
+      {/* Exclusive Production Center Sub-View Tabs */}
+      {isProductionCenter && (
+        <View style={styles.cpTabsRow}>
+          <Chip
+            selected={cpTab === 'operacion'}
+            onPress={() => setCpTab('operacion')}
+            mode="flat"
+            icon="factory"
+            style={[styles.filterChip, cpTab === 'operacion' && styles.activeFilterChip]}
+            textStyle={{ fontSize: 12, color: cpTab === 'operacion' ? '#FFF' : '#F5F0EB', fontWeight: 'bold' }}
+          >
+            Operación y Consolidado Red
+          </Chip>
+          <Chip
+            selected={cpTab === 'historico'}
+            onPress={() => setCpTab('historico')}
+            mode="flat"
+            icon="chart-bar"
+            style={[styles.filterChip, cpTab === 'historico' && styles.activeFilterChip]}
+            textStyle={{ fontSize: 12, color: cpTab === 'historico' ? '#FFF' : '#F5F0EB', fontWeight: 'bold' }}
+          >
+            Histórico Porciones / Mes
+          </Chip>
+        </View>
+      )}
+
+      {/* Date Filter Preset Controls (hidden on Historical Monthly view which has its own period/store filters) */}
+      {(!isProductionCenter || cpTab === 'operacion') && (
       <Card style={styles.filterCard} mode="outlined">
         <Card.Content style={{ paddingVertical: 8 }}>
           <View style={styles.presetContainer}>
@@ -326,6 +356,7 @@ export default function DashboardScreen() {
           )}
         </Card.Content>
       </Card>
+      )}
 
       {/* STORE MODE (Local 1, Local 2, etc.) */}
       {!isProductionCenter ? (
@@ -525,12 +556,16 @@ export default function DashboardScreen() {
       ) : (
         /* PRODUCTION CENTER MODE */
         <ScrollView style={{ flex: 1 }}>
-          <ProductionCenterDashboard
-            storeId={selectedStoreId}
-            startDate={startDateStr}
-            endDate={endDateStr}
-            totalDays={totalDays}
-          />
+          {cpTab === 'historico' ? (
+            <HistoricalPortionsView />
+          ) : (
+            <ProductionCenterDashboard
+              storeId={selectedStoreId}
+              startDate={startDateStr}
+              endDate={endDateStr}
+              totalDays={totalDays}
+            />
+          )}
           <View style={{ height: 80 }} />
         </ScrollView>
       )}
@@ -544,6 +579,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
+  },
+  cpTabsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 10,
   },
   filterCard: {
     backgroundColor: '#1E1E1E',

@@ -1,6 +1,12 @@
 import { supabase } from '../../lib/supabase';
 import { Sale, SaleItem, SaleItemAddition } from '../../domain/entities';
-import { ISaleRepository, DailySummary, DashboardMetrics } from '../../domain/interfaces/repositories';
+import {
+  ISaleRepository,
+  DailySummary,
+  DashboardMetrics,
+  HistoricalMonthlyPortionRow,
+  CpOperationsDashboardData,
+} from '../../domain/interfaces/repositories';
 import { PaymentMethod } from '../../domain/enums';
 import { colombiaDateRangeToUtc } from '../../utils/dates';
 
@@ -518,6 +524,29 @@ export class SupabaseSaleRepository implements ISaleRepository {
     });
     if (error) throw error;
     return data;
+  }
+
+  async getHistoricalMonthlyPortions(startMonth?: string, endMonth?: string): Promise<HistoricalMonthlyPortionRow[]> {
+    const { data, error } = await supabase.rpc('get_historical_monthly_portions', {
+      p_start_month: startMonth ?? null,
+      p_end_month: endMonth ?? null,
+    });
+    if (error) throw error;
+    return (data ?? []) as HistoricalMonthlyPortionRow[];
+  }
+
+  async getCpOperationsDashboard(
+    cpStoreId: string,
+    startDate: string,
+    endDate: string,
+  ): Promise<CpOperationsDashboardData> {
+    const { data, error } = await supabase.rpc('get_cp_operations_dashboard', {
+      p_cp_store_id: cpStoreId,
+      p_start_date: startDate,
+      p_end_date: endDate,
+    });
+    if (error) throw error;
+    return data as CpOperationsDashboardData;
   }
 
   private async fetchSaleItems(saleId: string): Promise<SaleItem[]> {
